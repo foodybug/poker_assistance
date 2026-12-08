@@ -4,21 +4,27 @@
         Title="포커 창 선택"
         WindowStyle="None"
         AllowsTransparency="True"
-        Background="#30000000"
-        WindowState="Maximized"
+        Background="#01000000"
+        ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        WindowStartupLocation="Manual"
         Topmost="True"
         Cursor="Cross"
-        MouseLeftButtonDown="Window_MouseLeftButtonDown"
-        KeyDown="Window_KeyDown">
+        PreviewMouseDown="Window_PreviewMouseDown"
+        PreviewMouseUp="Window_PreviewMouseUp"
+        PreviewKeyDown="Window_KeyDown">
     <Grid>
-        <Border Background="#D00F172A" CornerRadius="12" Padding="24,16" 
-                HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,40,0,0"
+        <Border x:Name="InstructionPanel" Background="#F00F172A" CornerRadius="12" Padding="24,16"
+                HorizontalAlignment="Left" VerticalAlignment="Top"
                 BorderBrush="#38BDF8" BorderThickness="1.5">
             <StackPanel HorizontalAlignment="Center">
-                <TextBlock Text="🎯 지정할 포커 게임 창(넷마블/윈조이)을 마우스로 클릭하세요!" 
+                <TextBlock Text="분석할 게임 창 안쪽을 한 번 클릭하세요"
                            FontSize="18" FontWeight="ExtraBold" Foreground="#38BDF8" HorizontalAlignment="Center"/>
-                <TextBlock Text="클릭한 위치의 창이 자동으로 분석 대상으로 지정됩니다. (취소: ESC)" 
+                <TextBlock x:Name="PickerStatusText" Text="선택용 클릭은 게임에 전달하지 않습니다. 취소: ESC · 제한: 30초"
                            FontSize="13" Foreground="#94A3B8" HorizontalAlignment="Center" Margin="0,6,0,0"/>
+                <TextBlock Text="안내가 게임 위에 보이지 않으면 ESC로 취소하고 대상 창 목록에서 선택하세요."
+                           FontSize="12" Foreground="#94A3B8" HorizontalAlignment="Center" Margin="0,6,0,0"/>
+                <Button Content="선택 취소 (ESC)" Click="Cancel_Click" Margin="0,12,0,0" Padding="14,6" HorizontalAlignment="Center" Cursor="Hand"/>
             </StackPanel>
         </Border>
     </Grid>

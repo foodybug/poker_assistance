@@ -94,7 +94,7 @@ public partial class MainWindow
             suppliedFrame?.Dispose();
             return;
         }
-        if (_closing) { suppliedFrame?.Dispose(); return; }
+        if (_closing || _selectingWindow) { suppliedFrame?.Dispose(); return; }
         if (!await _captureGate.WaitAsync(0))
         {
             suppliedFrame?.Dispose();
@@ -141,7 +141,8 @@ public partial class MainWindow
             if (readout == null)
             {
                 _latestState = new();
-                ShowWaiting("대상 창을 캡처하지 못했습니다. 창 상태를 확인하세요.");
+                ShowWaiting("선택한 창의 화면을 읽지 못했습니다. 최소화·다른 창의 가림을 해제하고, 게임은 창 모드로 표시한 뒤 다시 캡처하세요.");
+                PeriodicStatusText.Text = "창은 지정되었으나 화면 캡처 실패 · 창 모드와 가림 상태를 확인하세요.";
                 return;
             }
             _latestState = readout.State;

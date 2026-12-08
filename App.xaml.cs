@@ -12,7 +12,7 @@ public partial class App : System.Windows.Application
     public static bool IsSmokeTest { get; private set; }
     protected override void OnStartup(System.Windows.StartupEventArgs e)
     {
-        IsSmokeTest = e.Args.Contains("--smoke-ui");
+        IsSmokeTest = e.Args.Contains("--smoke-ui") || e.Args.Contains("--smoke-picker");
         string logPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "startup.log");
         void Log(string msg)
         {
@@ -56,7 +56,9 @@ public partial class App : System.Windows.Application
                 ["learning"] = Tests.ImitationLearningTests.RunAllTests,
                 ["agent"] = Tests.AgentExecutionTests.RunAllTests,
                 ["agent-integration"] = Tests.AgentIntegrationTests.RunAllTests,
-                ["agent-audit"] = Tests.AgentAuditTests.RunAllTests
+                ["agent-audit"] = Tests.AgentAuditTests.RunAllTests,
+                ["window-selection"] = Tests.WindowSelectionTests.RunAllTests,
+                ["window-gesture"] = Tests.WindowPickerGestureTests.RunAllTests
             };
             int result = 0;
             if (group != "all" && !suites.ContainsKey(group)) result = 1;
@@ -69,6 +71,15 @@ public partial class App : System.Windows.Application
             Console.WriteLine($"=== Test run {(result == 0 ? "PASS" : "FAIL")} ({result} suite/assertion failures) ===");
             Log($"Tests completed with exit code: {result}");
             Environment.Exit(result);
+            return;
+        }
+
+        if (e.Args.Contains("--smoke-picker"))
+        {
+            base.OnStartup(e);
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            int result = Tests.WindowPickerUiTests.RunAllTests();
+            Shutdown(result);
             return;
         }
 

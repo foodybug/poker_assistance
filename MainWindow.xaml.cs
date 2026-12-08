@@ -30,6 +30,10 @@ public partial class MainWindow : Window
     private List<Card> _currentHeroCards = new();
     private List<Card> _currentBoardCards = new();
     private readonly List<(IntPtr Hwnd, string Title)> _detectedWindows = new();
+    private WindowPickerOverlay? _windowPicker;
+    private bool _selectingWindow;
+    internal bool IsWindowPickerOpen => _selectingWindow;
+    internal void OpenWindowPickerForTest() => PickWindow_Click(this, new RoutedEventArgs());
 
     [DllImport("gdi32.dll")]
     public static extern bool DeleteObject(IntPtr hObject);
@@ -199,35 +203,81 @@ public partial class MainWindow : Window
 
     private void PickWindow_Click(object sender, RoutedEventArgs e)
     {
-        var overlay = new WindowPickerOverlay(pickedHwnd =>
+        if (_closing || _selectingWindow) return;
+        _selectingWindow = true;
+        PickWindowBtn.IsEnabled = false;
+        bool periodic = _periodicTimer.IsEnabled;
+        bool monitoring = _turnDetector?.IsMonitoring == true;
+        bool freshness = _freshnessTimer.IsEnabled;
+        WindowPickerOverlay? overlay = null;
+        try
         {
-            if (pickedHwnd != IntPtr.Zero)
+            _periodicTimer.Stop();
+            _freshnessTimer.Stop();
+            _turnDetector?.StopMonitoring();
+            _pendingManualCapture = false;
+            ResetObservedState(); // 진행 중 OCR/추천 결과와 기록·자동 입력 세션도 무효화합니다.
+            overlay = new WindowPickerOverlay { Owner = this };
+            _windowPicker = overlay;
+            overlay.ShowDialog();
+        }
+        catch (Exception ex)
+        {
+            LogStartup($"[WindowPicker] {ex}");
+            ShowWaiting($"창 선택을 시작하지 못했습니다: {ex.Message}");
+            return;
+        }
+        finally
+        {
+            if (overlay?.IsVisible == true) overlay.Close();
+            _windowPicker = null;
+            _selectingWindow = false;
+            if (!_closing)
             {
-                string title = ScreenCaptureService.GetWindowDisplay(pickedHwnd);
-                _turnDetector?.SetTargetWindow(pickedHwnd);
-
-                int found = -1;
-                for (int i = 0; i < _detectedWindows.Count; i++)
-                {
-                    if (_detectedWindows[i].Hwnd == pickedHwnd) { found = i; break; }
-                }
-
-                if (found >= 0)
-                {
-                    TargetWindowComboBox.SelectedIndex = found;
-                }
-                else
-                {
-                    _detectedWindows.Add((pickedHwnd, title));
-                    TargetWindowComboBox.Items.Add(title);
-                    TargetWindowComboBox.SelectedIndex = _detectedWindows.Count - 1;
-                }
-
-                RefreshInspectors();
-                MessageBox.Show($"포커 게임 창이 지정되었습니다:\n{title}", "창 지정 완료", MessageBoxButton.OK, MessageBoxImage.Information);
+                PickWindowBtn.IsEnabled = true;
+                if (periodic) _periodicTimer.Start();
+                if (freshness) _freshnessTimer.Start();
+                if (monitoring) _turnDetector?.StartMonitoring();
             }
-        });
-        overlay.Show();
+        }
+        if (_closing || overlay == null) return;
+        if (overlay.PickedHwnd == IntPtr.Zero)
+        {
+            ShowWaiting(overlay.ResultMessage);
+            PeriodicStatusText.Text = overlay.ResultMessage;
+            return;
+        }
+        // 선택창을 완전히 닫고 참조/타이머를 정리한 뒤에만 실제 대상을 적용합니다.
+        ApplyPickedWindow(overlay.PickedHwnd);
+    }
+
+    private void ApplyPickedWindow(IntPtr pickedHwnd)
+    {
+        ScreenCaptureService.GetWindowThreadProcessId(pickedHwnd, out uint processId);
+        if (processId == 0 || processId == (uint)Environment.ProcessId || !ScreenCaptureService.IsWindowVisible(pickedHwnd))
+        {
+            ShowWaiting("선택한 창이 닫혔거나 사용할 수 없습니다. 다시 선택하세요.");
+            return;
+        }
+        string title = ScreenCaptureService.GetWindowDisplay(pickedHwnd);
+        int found = _detectedWindows.FindIndex(window => window.Hwnd == pickedHwnd);
+        if (found < 0)
+        {
+            _detectedWindows.Add((pickedHwnd, title));
+            TargetWindowComboBox.Items.Add(title);
+            found = _detectedWindows.Count - 1;
+        }
+        else TargetWindowComboBox.Items[found] = title;
+        bool unchanged = TargetWindowComboBox.SelectedIndex == found;
+        TargetWindowComboBox.SelectedIndex = found;
+        if (unchanged)
+        {
+            _turnDetector?.SetTargetWindow(pickedHwnd);
+            ResetObservedState();
+        }
+        TargetWindowComboBox.ToolTip = $"선택한 창: {title}\nHWND 0x{pickedHwnd:X} · PID {processId}";
+        PeriodicStatusText.Text = $"창 지정 완료: {title} · 화면 확인 중";
+        _ = CaptureAndAnalyzeAsync();
     }
 
     // ==========================================
@@ -282,7 +332,7 @@ public partial class MainWindow : Window
 
     public void ExecutePeriodicUpdate()
     {
-        if (_closing) return;
+        if (_closing || _selectingWindow) return;
         if (DateTime.UtcNow - _latestState.ObservedAtUtc > TimeSpan.FromSeconds(5) && ManualCardsCheck.IsChecked != true)
             ShowWaiting("화면 정보가 오래되어 재확인 중입니다.");
         _ = CaptureAndAnalyzeAsync();
@@ -730,6 +780,7 @@ public partial class MainWindow : Window
     private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
         _closing = true;
+        _windowPicker?.Close();
         _requestVersion++;
         _inputDebounce.Stop();
         _freshnessTimer.Stop();

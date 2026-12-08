@@ -19,7 +19,7 @@ public class ScreenCaptureService
     [DllImport("user32.dll")]
     private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
 
     [DllImport("user32.dll")]
@@ -35,16 +35,18 @@ public class ScreenCaptureService
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
     [DllImport("user32.dll")]
-    private static extern IntPtr WindowFromPoint(POINT Point);
+    private static extern IntPtr GetTopWindow(IntPtr hWnd);
 
     [DllImport("user32.dll")]
-    private static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+    private static extern IntPtr GetWindow(IntPtr hWnd, uint command);
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
 
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
     private const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
-    private const uint GA_ROOT = 2;
 
     private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
@@ -68,14 +70,7 @@ public class ScreenCaptureService
 
     public static IntPtr GetRootWindowFromPoint(int screenX, int screenY)
     {
-        var pt = new POINT { X = screenX, Y = screenY };
-        IntPtr hwnd = WindowFromPoint(pt);
-        if (hwnd != IntPtr.Zero)
-        {
-            IntPtr root = GetAncestor(hwnd, GA_ROOT);
-            if (root != IntPtr.Zero) return root;
-        }
-        return hwnd;
+        return new WindowSelectionService().TrySelect(screenX, screenY, out var window, out _) ? window : IntPtr.Zero;
     }
 
     public static string GetWindowDisplay(IntPtr hWnd)
@@ -112,13 +107,14 @@ public class ScreenCaptureService
 
         EnumWindows((hWnd, lParam) =>
         {
-            if (!IsWindowVisible(hWnd)) return true;
+            if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return true;
 
-            GetWindowRect(hWnd, out RECT r);
+            if (!GetWindowBounds(hWnd, out RECT r)) return true;
             if (r.Width < 150 || r.Height < 100) return true;
 
             uint pid = 0;
             GetWindowThreadProcessId(hWnd, out pid);
+            if (pid == 0 || pid == (uint)Environment.ProcessId) return true;
             string procName = "";
             if (pid > 0)
             {
@@ -192,8 +188,20 @@ public class ScreenCaptureService
         {
             return null;
         }
+        GetWindowThreadProcessId(hWnd, out uint targetProcessId);
+        if (targetProcessId == 0) return null;
 
-        // 화면 좌표 복사보다 창 자체의 렌더링을 우선합니다. 가려진 창도 다른 앱의 픽셀이 섞이지 않습니다.
+        // GPU 게임이 PrintWindow를 처리하지 않거나 오래 대기하는 경우를 피합니다.
+        // 실제로 가려지지 않은 창만 화면에서 먼저 읽으며, 선택 차폐창/HUD도 가림으로 취급합니다.
+        if (IsWindowUnobscured(hWnd, rect))
+        {
+            var screenFrame = CaptureDesktopRegion(new Rectangle(rect.Left, rect.Top, rect.Width, rect.Height));
+            if (screenFrame != null && IsFrameUsable(screenFrame) && IsSameVisibleTarget(hWnd, targetProcessId, rect)) return screenFrame;
+            screenFrame?.Dispose();
+        }
+
+        if (!IsSameTarget(hWnd, targetProcessId, rect)) return null;
+        // 가려진 창은 자체 렌더링으로만 읽습니다. 다른 앱의 픽셀이 섞이지 않습니다.
         if (GetWindowRect(hWnd, out RECT windowRect) && windowRect.Width > 20 && windowRect.Height > 20)
         {
             using var rendered = new Bitmap(windowRect.Width, windowRect.Height, PixelFormat.Format32bppArgb);
@@ -210,7 +218,7 @@ public class ScreenCaptureService
             if (printed && x >= 0 && y >= 0 && x + rect.Width <= rendered.Width && y + rect.Height <= rendered.Height)
             {
                 var crop = rendered.Clone(new Rectangle(x, y, rect.Width, rect.Height), PixelFormat.Format32bppArgb);
-                if (IsFrameUsable(crop)) return crop;
+                if (IsFrameUsable(crop) && IsSameTarget(hWnd, targetProcessId, rect)) return crop;
                 crop.Dispose();
             }
         }
@@ -218,7 +226,7 @@ public class ScreenCaptureService
         // PrintWindow를 지원하지 않는 앱은 창이 실제로 보일 때만 화면 복사를 허용합니다.
         if (!IsWindowUnobscured(hWnd, rect)) return null;
         var visible = CaptureDesktopRegion(new Rectangle(rect.Left, rect.Top, rect.Width, rect.Height));
-        if (visible != null && !IsFrameUsable(visible))
+        if (visible != null && (!IsFrameUsable(visible) || !IsSameVisibleTarget(hWnd, targetProcessId, rect)))
         {
             visible.Dispose();
             return null;
@@ -226,20 +234,36 @@ public class ScreenCaptureService
         return visible;
     }
 
-    private static bool IsWindowUnobscured(IntPtr target, RECT bounds)
+    private static bool IsSameTarget(IntPtr target, uint processId, RECT bounds)
     {
-        for (int row = 0; row < 9; row++)
-            for (int col = 0; col < 9; col++)
+        GetWindowThreadProcessId(target, out uint currentProcessId);
+        return currentProcessId == processId && IsWindowVisible(target) && !IsIconic(target) &&
+            GetWindowBounds(target, out var current) && current.Left == bounds.Left && current.Top == bounds.Top &&
+            current.Right == bounds.Right && current.Bottom == bounds.Bottom;
+    }
+
+    private static bool IsSameVisibleTarget(IntPtr target, uint processId, RECT bounds) =>
+        IsSameTarget(target, processId, bounds) && IsWindowUnobscured(target, bounds);
+
+    internal static bool IsWindowUnobscured(IntPtr target, RECT bounds)
+    {
+        // 점 표본은 작은 HUD를 놓치고 WindowFromPoint는 비활성 게임을 건너뛸 수 있습니다.
+        // 실제 Z 순서에서 대상보다 앞에 있는 모든 창과의 사각형 교차를 확인합니다.
+        var visited = new HashSet<IntPtr>();
+        for (IntPtr window = GetTopWindow(IntPtr.Zero); window != IntPtr.Zero && visited.Count < 10000 && visited.Add(window); window = GetWindow(window, 2))
+        {
+            if (window == target) return IsWindowVisible(target) && !IsIconic(target);
+            if (!IsWindowVisible(window) || IsIconic(window)) continue;
+            if (DwmGetWindowAttribute(window, 14, out int cloaked, sizeof(int)) == 0 && cloaked != 0) continue;
+            if (!GetWindowBounds(window, out var other))
             {
-                var point = new POINT
-                {
-                    X = bounds.Left + (int)((col + 0.5) * bounds.Width / 9),
-                    Y = bounds.Top + (int)((row + 0.5) * bounds.Height / 9)
-                };
-                var visible = WindowFromPoint(point);
-                if (visible == IntPtr.Zero || (visible != target && GetAncestor(visible, GA_ROOT) != target)) return false;
+                if (GetWindowRect(window, out var raw) && (raw.Width <= 0 || raw.Height <= 0)) continue;
+                return false;
             }
-        return true;
+            if (other.Left < bounds.Right && other.Right > bounds.Left && other.Top < bounds.Bottom && other.Bottom > bounds.Top)
+                return false; // 자체 HUD와 선택창도 캡처 픽셀을 가리는 창입니다.
+        }
+        return false;
     }
 
     internal static bool IsFrameUsable(Bitmap bitmap)
