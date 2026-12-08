@@ -1,315 +1,208 @@
-using System;
-using System.Collections.Generic;
 using PokerAssistant.Core;
 
 namespace PokerAssistant.Engine;
 
-public enum ActionType
+public enum ActionType { Fold, Check, Call, RaiseSmall, RaiseMedium, RaiseLarge, AllIn, Wait }
+public enum Position { UTG, MP, CO, BTN, SB, BB }
+
+/// <param name="Amount">지금부터 추가로 투입하는 금액. 레이즈는 콜 금액을 포함합니다.</param>
+public record ActionEvCandidate(ActionType Action, string Name, double Amount, double ExpectedValue,
+    double FoldProbability, string Reason)
 {
-    Fold,
-    Check,
-    Call,
-    RaiseSmall,  // 30% Pot / 쿼터
-    RaiseMedium, // 50% Pot / 하프
-    RaiseLarge,  // 75%~100% Pot / 풀, 따당
-    AllIn        // 올인
+    public double CalledEquity { get; init; }
+    public bool IsEstimate { get; init; } = true;
 }
 
-public enum Position
+public record StrategyAdvice(ActionType RecommendedAction, string ActionNameKr, string ActionColorHex,
+    double PotOdds, double Equity, double ExpectedValue, string SummaryReason, string TacticalDetails,
+    string BetSizingRecommendation)
 {
-    UTG,
-    MP,
-    CO,
-    BTN,
-    SB,
-    BB
+    public IReadOnlyList<ActionEvCandidate> CandidateActions { get; init; } = Array.Empty<ActionEvCandidate>();
+    public IReadOnlyList<string> Assumptions { get; init; } = Array.Empty<string>();
+    public bool IsEstimate { get; init; } = true;
+    public bool IsActionable { get; init; }
 }
 
-public record StrategyAdvice(
-    ActionType RecommendedAction,
-    string ActionNameKr,
-    string ActionColorHex,
-    double PotOdds,
-    double Equity,
-    double ExpectedValue,
-    string SummaryReason,
-    string TacticalDetails,
-    string BetSizingRecommendation
-);
-
+/// <summary>
+/// 기존 호출 이름을 보존한 추정 EV 비교기입니다. 균형 전략/GTO 솔버가 아닙니다.
+/// PotSize는 상대의 현재 베팅까지 포함한 현재 팟입니다.
+/// EffectiveStack은 이번 결정에서 콜을 포함하여 추가 투입 가능한 공통 한도입니다.
+/// </summary>
 public static class GtoStrategyEngine
 {
-    public static StrategyAdvice EvaluateAction(
-        IReadOnlyList<Card> heroCards,
-        IReadOnlyList<Card> boardCards,
-        SimulationResult sim,
-        double potSize = 1000,
-        double callAmount = 200,
-        Position position = Position.BTN,
-        double heroStack = 5000)
+    public static StrategyAdvice EvaluateAction(IReadOnlyList<Card> heroCards, IReadOnlyList<Card> boardCards,
+        SimulationResult sim, double potSize = double.NaN, double callAmount = double.NaN,
+        Position position = Position.BTN, double heroStack = double.NaN) =>
+        EvaluateAction(new TableState
+        {
+            HeroCards = heroCards, BoardCards = boardCards, PotSize = double.IsFinite(potSize) ? potSize : null,
+            CallAmount = double.IsFinite(callAmount) ? callAmount : null, HeroPosition = position,
+            HeroStack = double.IsFinite(heroStack) ? heroStack : null,
+            EffectiveStack = null, OpponentCount = 1, IsStable = true, IsHeroTurn = true
+        }, sim);
+
+    public static StrategyAdvice EvaluateAction(TableState state, SimulationResult sim)
     {
-        double potOdds = 0;
-        if (callAmount > 0 && potSize + callAmount > 0)
+        if (state == null || state.HeroCards == null || state.BoardCards == null)
+            return Waiting("테이블 상태가 없습니다.");
+        var validation = state.Validate().ToList();
+        int confirmedActive = state.Opponents.Count(o => !o.IsHero && o.IsActive == true && o.Action != PlayerActionType.Fold);
+        if (state.OpponentCount.HasValue && confirmedActive > state.OpponentCount.Value)
+            validation.Add($"확인된 활성 상대 {confirmedActive}명이 입력/인식된 상대 수 {state.OpponentCount.Value}명보다 많습니다.");
+        if (state.HeroPosition.HasValue && !Enum.IsDefined(state.HeroPosition.Value)) validation.Add("유효하지 않은 포지션입니다.");
+        if (state.BigBlind.HasValue && (!double.IsFinite(state.BigBlind.Value) || state.BigBlind.Value <= 0)) validation.Add("빅블라인드는 양수여야 합니다.");
+        if (!state.IsStable) validation.Add("카드와 상황이 안정될 때까지 기다립니다.");
+        if (!state.IsHeroTurn) validation.Add("내 차례로 확인되지 않았습니다.");
+        if (sim == null || !sim.IsValid || sim.TotalSimulations < 1 || !double.IsFinite(sim.Equity) || sim.Equity is < 0 or > 100)
+            validation.AddRange(sim?.ValidationErrors.Count > 0 ? sim.ValidationErrors : new[] { "유효한 에퀴티 계산이 필요합니다." });
+        if (validation.Count > 0) return Waiting(string.Join(" ", validation.Distinct()));
+
+        double pot = state.PotSize!.Value, call = state.CallAmount!.Value;
+        double equity = sim!.Equity / 100;
+        int opponents = state.OpponentCount!.Value;
+        var assumptions = sim.Assumptions.Concat(state.Warnings).ToList();
+        assumptions.Add("현재 팟에는 상대의 현재 베팅이 이미 포함됩니다. 콜 EV = 에퀴티 × (현재 팟 + 콜) − 콜입니다.");
+        assumptions.Add("아래 EV는 이후 추가 베팅 없이 쇼다운하는 단일 의사결정 모형입니다. 레이크·사이드팟은 계산하지 않습니다.");
+        if (call > 0 && !state.HeroStack.HasValue)
+            return Waiting("콜 지불 가능 여부를 확인할 내 남은 스택을 입력하세요.", assumptions);
+        if (state.HeroStack.HasValue && call > state.HeroStack.Value)
+            return Waiting("콜 금액이 남은 스택보다 큽니다. 부분 올인의 공통 팟/사이드팟을 확인해야 합니다.", assumptions);
+        if (state.EffectiveStack.HasValue && call > state.EffectiveStack.Value)
+            return Waiting("콜 금액이 유효 스택보다 큽니다. 유효 스택과 사이드팟을 확인하세요.", assumptions);
+        if (!double.IsFinite(pot + call)) return Waiting("팟과 콜 금액이 계산 가능한 범위를 벗어났습니다.", assumptions);
+
+        var candidates = new List<ActionEvCandidate>();
+        double potOdds = call > 0 ? call / (pot + call) * 100 : 0;
+        if (call > 0)
         {
-            potOdds = Math.Round((callAmount / (potSize + callAmount)) * 100.0, 1);
+            candidates.Add(new(ActionType.Fold, "폴드", 0, 0, 0, "이미 낸 금액은 매몰비용이며 이번 결정의 추가 손익은 0입니다."));
+            candidates.Add(new(ActionType.Call, "콜", call, equity * (pot + call) - call, 0,
+                "현재 상대 범위에 대한 공통 팟 지분으로 계산한 콜 EV입니다.") { CalledEquity = sim.Equity });
         }
+        else candidates.Add(new(ActionType.Check, "체크", 0, equity * pot, 0,
+            "추가 비용 없이 현재 에퀴티를 실현한다는 가정입니다.") { CalledEquity = sim.Equity });
 
-        double totalPotIfCall = potSize + callAmount * 2;
-        int evDecimals = potSize < 1000 ? 1 : 0;
-        double ev = Math.Round((sim.Equity / 100.0 * totalPotIfCall) - callAmount, evDecimals);
-
-        // Preflop logic
-        if (boardCards.Count == 0)
+        bool sharedBoard = state.BoardCards.Count == 5 &&
+            HandEvaluator.Evaluate(state.HeroCards.Concat(state.BoardCards).ToArray()).Score == HandEvaluator.Evaluate(state.BoardCards).Score;
+        if (sharedBoard) assumptions.Add("현재 최선의 5장은 보드 공통 패입니다. 내 홀카드만의 몬스터 핸드로 평가하지 않습니다.");
+        var inactiveSeats = state.Opponents.Where(p => p.IsHero || p.IsActive == false || p.Action == PlayerActionType.Fold)
+            .Select(p => p.SeatIndex).ToHashSet();
+        var streetHistory = state.ActionHistory.Where(h => h.Street == state.Street).OrderBy(h => h.ObservedAtUtc).ToArray();
+        bool anyAllIn = state.LastOpponentAction == PlayerActionType.AllIn ||
+            state.Opponents.Any(p => !p.IsHero && p.IsActive != false && p.Action == PlayerActionType.AllIn) ||
+            // 올인은 다음 스트리트에도 유지됩니다. 표식이 사라져 Unknown이 되어도 폴드로 간주하지 않습니다.
+            state.ActionHistory.Any(h => h.Action == PlayerActionType.AllIn && !inactiveSeats.Contains(h.SeatIndex));
+        if (anyAllIn && opponents > 1)
+            return Waiting("다자 올인은 각 상대의 누적 투입액과 사이드팟이 필요합니다. 현재 정보만으로 액션 EV를 비교하지 않습니다.", assumptions);
+        bool fullStacks = state.HeroStack.HasValue && state.EffectiveStack.HasValue;
+        double? minimumIncrement = MinimumIncrement(state, streetHistory, call);
+        if (call > 0 && HasAmbiguousAggression(streetHistory))
+            assumptions.Add("같은 시각에 여러 베팅·레이즈를 관측하여 실제 행동 순서를 확정할 수 없습니다. 최소 레이즈가 미확정이므로 공격 후보를 생략했습니다.");
+        if (!fullStacks) assumptions.Add("내 남은 스택 또는 유효 스택이 미확인되어 레이즈·올인 비교를 생략했습니다.");
+        if (minimumIncrement == null) assumptions.Add(call > 0
+            ? "직전 완전한 베팅/레이즈 증액을 확인하지 못해 최소 레이즈를 보장할 수 없습니다. 공격 후보를 생략했습니다."
+            : "빅블라인드가 미확인되어 최소 베팅 금액을 보장할 수 없습니다. 공격 후보를 생략했습니다.");
+        if (anyAllIn) assumptions.Add("이미 올인한 상대는 폴드하지 않습니다. 사이드팟 정보가 없어 추가 공격 후보를 생략했습니다.");
+        if (fullStacks && minimumIncrement.HasValue && !anyAllIn)
         {
-            return EvaluatePreflop(heroCards, position, potSize, callAmount, sim.Equity, potOdds, ev);
-        }
-
-        // Postflop logic
-        return EvaluatePostflop(heroCards, boardCards, sim, potSize, callAmount, heroStack, potOdds, ev);
-    }
-
-    private static StrategyAdvice EvaluatePreflop(
-        IReadOnlyList<Card> heroCards,
-        Position position,
-        double potSize,
-        double callAmount,
-        double equity,
-        double potOdds,
-        double ev)
-    {
-        if (heroCards.Count < 2)
-        {
-            return new StrategyAdvice(
-                ActionType.Fold, "다이 (FOLD)", "#E53E3E", potOdds, equity, ev,
-                "카드 미인식", "핸드를 감지하지 못했습니다.", "0"
-            );
-        }
-
-        var c1 = heroCards[0];
-        var c2 = heroCards[1];
-        int high = Math.Max((int)c1.Rank, (int)c2.Rank);
-        int low = Math.Min((int)c1.Rank, (int)c2.Rank);
-        bool isPair = c1.Rank == c2.Rank;
-        bool isSuited = c1.Suit == c2.Suit;
-
-        // Tier 1: Monsters (AA, KK, QQ, AKs)
-        if (isPair && high >= 12 || (high == 14 && low == 13 && isSuited))
-        {
-            return new StrategyAdvice(
-                ActionType.RaiseLarge, "강력 레이즈 / 3-Bet", "#805AD5", potOdds, equity, ev,
-                "최상위 프리미엄 핸드 (Tier 1)",
-                $"프리미엄 핸드로 어떤 포지션에서도 레이즈 및 3-베팅 가치가 매우 높습니다. 팟을 선점하고 밸류를 구축하세요.",
-                "팟의 60%~100% (하프/풀 또는 3-Bet)"
-            );
-        }
-
-        // Tier 2: Strong hands (JJ, TT, 99, AQs, AJs, KQs, AKo, AQo)
-        if ((isPair && high >= 9) || 
-            (high == 14 && low >= 11 && isSuited) || 
-            (high == 13 && low == 12 && isSuited) ||
-            (high == 14 && low >= 12 && !isSuited))
-        {
-            if (callAmount > potSize * 0.8) // Facing huge 3-bet
+            double cap = Math.Min(state.HeroStack!.Value, state.EffectiveStack!.Value);
+            double spr = cap / pot;
+            assumptions.Add($"유효 스택/팟(SPR) {spr:F2}, {state.HeroPosition}, 상대 {opponents}명을 사용했습니다.");
+            assumptions.Add("베팅 EV의 폴드 확률과 콜 시 에퀴티 할인은 액션·포지션·SPR·보드 연결성에 따른 휴리스틱 추정입니다. 관측된 빈도나 GTO 확률이 아닙니다.");
+            assumptions.Add("공격 후보는 최소 1명이 추가 증액에 콜하는 공통 팟 모형입니다. 다자 에퀴티를 보수적으로 유지하며 복수 콜러의 추가 금액은 수익으로 가산하지 않습니다.");
+            var sizes = new[] { (ActionType.RaiseSmall, .33), (ActionType.RaiseMedium, .5), (ActionType.RaiseLarge, .75), (ActionType.RaiseLarge, 1.0) };
+            var considered = new HashSet<double>();
+            foreach (var (action, fraction) in sizes)
             {
-                return new StrategyAdvice(
-                    ActionType.Call, "콜 (CALL)", "#3182CE", potOdds, equity, ev,
-                    "강한 핸드 vs 상대 거대 베팅",
-                    "상대의 강한 공격을 상대로 적정 팟 오즈가 성립하므로 플랍을 확인합니다.",
-                    "콜"
-                );
+                double amount = call + Math.Max(minimumIncrement.Value, (pot + call) * fraction);
+                if (amount >= cap - Math.Max(1e-12, cap * 1e-10) || amount <= call || !considered.Add(amount)) continue;
+                AddAttack(action, call > 0 ? $"레이즈 {fraction:P0} 팟" : $"베팅 {fraction:P0} 팟", amount);
             }
-            return new StrategyAdvice(
-                ActionType.RaiseMedium, "오픈 레이즈 (RAISE)", "#805AD5", potOdds, equity, ev,
-                "상위 프리플랍 레인지 (Tier 2)",
-                $"{position} 포지션에서 주도권을 잡기 위해 표준 오픈 레이즈(하프)를 권장합니다.",
-                "2.5BB ~ 3BB (하프 레이즈)"
-            );
-        }
-
-        // Tier 3: Mid Pairs (88-66), Suited Broadways (KJs, QJs, JTs), Suited Aces (A2s-A9s)
-        if ((isPair && high >= 6) || 
-            (isSuited && high >= 11 && low >= 10) || 
-            (isSuited && high == 14))
-        {
-            if (callAmount == 0 || callAmount <= potSize * 0.25)
+            bool shortAllIn = cap == state.HeroStack.Value && cap > call && cap - call < minimumIncrement.Value;
+            if (cap > call && (cap - call >= minimumIncrement.Value || shortAllIn) && considered.Add(cap))
             {
-                var action = (position == Position.BTN || position == Position.CO) ? ActionType.RaiseSmall : ActionType.Call;
-                string actionName = action == ActionType.RaiseSmall ? "스틸 레이즈 (STEAL)" : "콜 / 림프 (CALL)";
-                return new StrategyAdvice(
-                    action, actionName, action == ActionType.RaiseSmall ? "#805AD5" : "#3182CE",
-                    potOdds, equity, ev,
-                    "플레이어블 투기적 핸드 (Tier 3)",
-                    $"{position} 레이트 포지션의 이점을 활용하여 셋마이닝(Set-mining) 및 플러시 드로우를 노립니다.",
-                    action == ActionType.RaiseSmall ? "쿼터~하프 레이즈" : "체크 / 콜"
-                );
+                AddAttack(ActionType.AllIn, shortAllIn ? "숏스택 올인" : cap == state.HeroStack.Value ? "올인" : "유효 스택 베팅", cap);
+                if (shortAllIn) assumptions.Add("최소 레이즈 증액에 못 미치는 숏스택 올인은 상대의 재레이즈 권리를 다시 열지 않습니다.");
             }
-            if (callAmount <= potSize * 0.4 && equity >= potOdds)
+
+            void AddAttack(ActionType action, string name, double amount)
             {
-                return new StrategyAdvice(
-                    ActionType.Call, "콜 (CALL)", "#3182CE", potOdds, equity, ev,
-                    "오즈에 맞는 참여",
-                    "낮은 베팅액 대비 잠재적 기대값(Implied Odds)이 충분하여 콜이 타당합니다.",
-                    "콜"
-                );
-            }
-        }
-
-        // Weak/Marginal hands
-        if (callAmount == 0)
-        {
-            return new StrategyAdvice(
-                ActionType.Check, "체크 (CHECK)", "#718096", potOdds, equity, ev,
-                "무료 플랍 확인",
-                "추가 지출 없이 무료로 플랍 카드를 확인합니다.",
-                "체크"
-            );
-        }
-
-        if (equity < potOdds || ev < 0)
-        {
-            return new StrategyAdvice(
-                ActionType.Fold, "다이 (FOLD)", "#E53E3E", potOdds, equity, ev,
-                "기대값 마이너스 (-EV) 핸드",
-                $"승률({equity}%)이 요구 팟오즈({potOdds}%)에 미치지 못합니다. 장기적 손실을 줄이기 위해 폴드하세요.",
-                "폴드"
-            );
-        }
-
-        return new StrategyAdvice(
-            ActionType.Call, "콜 (CALL)", "#3182CE", potOdds, equity, ev,
-            "한계 콜 (Marginal Call)",
-            "팟 오즈와 에퀴티가 비슷하여 방어 목적으로 콜을 고려할 수 있습니다.",
-            "콜"
-        );
-    }
-
-    private static StrategyAdvice EvaluatePostflop(
-        IReadOnlyList<Card> heroCards,
-        IReadOnlyList<Card> boardCards,
-        SimulationResult sim,
-        double potSize,
-        double callAmount,
-        double heroStack,
-        double potOdds,
-        double ev)
-    {
-        var allKnown = heroCards.Concat(boardCards).ToList();
-        var heroHand = HandEvaluator.Evaluate(allKnown);
-
-        // Monster hands: Flush, Full House, Quads, Straight, or high Trips
-        bool isMonster = heroHand.HandType >= HandType.Straight;
-        bool isStrongMade = heroHand.HandType == HandType.ThreeOfAKind || heroHand.HandType == HandType.TwoPair;
-        bool isTopPair = heroHand.HandType == HandType.OnePair && heroCards.Any(c => (int)c.Rank >= (int)boardCards.Max(b => b.Rank));
-        bool isStrongDraw = sim.Outs >= 8; // Open-ended straight draw or flush draw
-
-        // Check if facing a bet
-        bool facingBet = callAmount > 0;
-
-        // 1. Monster Hands (Huge Equity > 75%)
-        if (isMonster || sim.Equity >= 75)
-        {
-            if (heroStack <= potSize * 1.5 || sim.Equity >= 90)
-            {
-                return new StrategyAdvice(
-                    ActionType.AllIn, "올인 (ALL-IN)", "#D69E2E", potOdds, sim.Equity, ev,
-                    $"절대적 우위 ({heroHand.Description})",
-                    $"압도적인 승률({sim.Equity}%)을 보유한 몬스터 핸드입니다. 상대의 콜을 유도하거나 팟 전체를 흡수하세요.",
-                    "올인 또는 풀 베팅"
-                );
-            }
-            return new StrategyAdvice(
-                ActionType.RaiseLarge, "밸류 레이즈 (RAISE)", "#805AD5", potOdds, sim.Equity, ev,
-                $"강력한 밸류 핸드 ({heroHand.Description})",
-                $"승률 {sim.Equity}%로 최상의 상황입니다. 상대의 핸드로부터 최대 가치를 이끌어내기 위해 50%~75% 레이즈를 추천합니다.",
-                "하프 ~ 75% 팟 레이즈"
-            );
-        }
-
-        // 2. Strong Made Hands / Two Pair / Top Pair Good Kicker (Equity 55% ~ 75%)
-        if (isStrongMade || isTopPair || sim.Equity >= 55)
-        {
-            if (!facingBet)
-            {
-                return new StrategyAdvice(
-                    ActionType.RaiseMedium, "베팅 (BET 50%)", "#805AD5", potOdds, sim.Equity, ev,
-                    $"주도권 밸류 베팅 ({heroHand.Description})",
-                    $"에퀴티({sim.Equity}%) 우위를 바탕으로 드로우 핸드들에게 비싼 가격을 치르게 하기 위해 하프 베팅합니다.",
-                    "팟의 40% ~ 55% (하프)"
-                );
-            }
-            else
-            {
-                // If bet is huge vs top pair
-                if (callAmount > potSize * 0.8 && !isStrongMade)
+                double increment = amount - call;
+                double ratio = increment / (pot + call);
+                var orderedHistory = state.ActionHistory.GroupBy(h => h.ObservedAtUtc).Where(g => g.Count() == 1)
+                    .Select(g => g.Single()).Where(h => h.Street <= state.Street && h.ObservedAtUtc <= state.ObservedAtUtc)
+                    .DistinctBy(h => (h.SeatIndex, h.Street, h.Action, h.Amount)).ToArray();
+                int raises = orderedHistory.Count(h => h.Street == state.Street && h.Action is PlayerActionType.Raise or PlayerActionType.AllIn);
+                double pressure = state.LastOpponentAction switch
                 {
-                    return new StrategyAdvice(
-                        ActionType.Call, "콜 (CALL)", "#3182CE", potOdds, sim.Equity, ev,
-                        $"탑페어 캐처 콜",
-                        "상대의 강한 압박에 레이즈하기에는 리스크가 크므로 콜로 쇼다운까지 안전하게 확인합니다.",
-                        "콜"
-                    );
-                }
-                return new StrategyAdvice(
-                    ActionType.RaiseSmall, "레이즈 / 콜 (RAISE)", "#805AD5", potOdds, sim.Equity, ev,
-                    $"유리한 에퀴티 ({sim.Equity}%)",
-                    $"상대 베팅에 대해 아직 우위를 점하고 있습니다. 리레이즈로 상대의 블러프를 차단하거나 콜합니다.",
-                    "콜 또는 쿼터 레이즈"
-                );
+                    PlayerActionType.Raise => .18,
+                    PlayerActionType.Bet => .08,
+                    _ => 0
+                };
+                double priorPressure = orderedHistory.Where(h => h.Street < state.Street && h.Action is PlayerActionType.Raise or PlayerActionType.AllIn)
+                    .Sum(h => .04 * Math.Pow(.6, (int)state.Street - (int)h.Street));
+                pressure += Math.Min(.16, raises * .04 + priorPressure) + Math.Min(.12, call / pot * .08);
+                double positionEffect = state.HeroPosition switch
+                { Position.BTN => .06, Position.CO => .035, Position.UTG => -.04, Position.SB => -.05, _ => 0 };
+                bool wet = sim.BoardTexture.Contains("연결성 높음") || state.BoardCards.GroupBy(c => c.Suit).Any(g => g.Count() >= 3);
+                double perOpponentFold = Math.Clamp(.24 + .3 * ratio / (1 + ratio) + positionEffect - pressure -
+                    (spr < 1.5 ? .1 : 0) - (wet ? .04 : 0), .02, .7);
+                double foldProbability = sharedBoard ? 0 : Math.Pow(perOpponentFold, opponents);
+                double tightening = 1 + Math.Min(3, ratio) * .65 + pressure + (wet ? .12 : 0) + (opponents - 1) * .08;
+                double calledEquity = sharedBoard ? equity : equity / (equity + (1 - equity) * tightening);
+                double showdownPot = pot + amount + increment;
+                double ev = foldProbability * pot + (1 - foldProbability) * (calledEquity * showdownPot - amount);
+                candidates.Add(new(action, name, amount, ev, foldProbability * 100,
+                    $"전원 폴드 {foldProbability:P1}, 콜 시 에퀴티 {calledEquity:P1} 가정. 상대 {opponents}명, {state.HeroPosition}, SPR {spr:F2}, {sim.BoardTexture}.")
+                { CalledEquity = calledEquity * 100 });
             }
         }
-
-        // 3. Drawing Hands (Flush Draw, Straight Draw, Outs >= 8)
-        if (isStrongDraw)
+        candidates = candidates.Where(c => double.IsFinite(c.ExpectedValue)).ToList();
+        if (candidates.Count == 0) return Waiting("금액이 계산 가능한 범위를 벗어났습니다.", assumptions);
+        var best = candidates[0];
+        double tolerance = Math.Max(1e-9, pot * .002);
+        foreach (var candidate in candidates.Skip(1))
+            if (candidate.ExpectedValue > best.ExpectedValue + tolerance ||
+                Math.Abs(candidate.ExpectedValue - best.ExpectedValue) <= tolerance && candidate.Amount < best.Amount)
+                best = candidate;
+        string color = best.Action switch
+        { ActionType.Fold => "#E53E3E", ActionType.Check => "#718096", ActionType.Call => "#3182CE", ActionType.AllIn => "#D69E2E", _ => "#805AD5" };
+        return new(best.Action, best.Name, color, Math.Round(potOdds, 2), sim.Equity,
+            Math.Round(best.ExpectedValue, 2), $"현재 가정에서 {best.Name}의 추정 EV가 가장 높습니다.",
+            $"{sim.HeroCurrentHand} · {sim.BoardTexture}\n{best.Reason}\n상대 범위: {sim.RangeDescription}",
+            best.Amount > 0 ? $"추가 투입 {best.Amount:N2}" : "추가 투입 0")
         {
-            if (!facingBet)
-            {
-                return new StrategyAdvice(
-                    ActionType.RaiseSmall, "세미 블러프 (SEMI-BLUFF)", "#805AD5", potOdds, sim.Equity, ev,
-                    $"강력한 드로우 ({sim.Outs} Outs)",
-                    $"{sim.Outs}개의 아웃츠를 가진 발전 가능성 높은 핸드입니다. 폴드 에퀴티를 얻기 위해 세미 블러프로 주도권을 잡습니다.",
-                    "팟의 33% ~ 50% (쿼터/하프)"
-                );
-            }
-            else
-            {
-                if (sim.Equity >= potOdds || ev > 0)
-                {
-                    return new StrategyAdvice(
-                        ActionType.Call, "콜 (CALL)", "#3182CE", potOdds, sim.Equity, ev,
-                        $"오즈 적합 콜 (+EV)",
-                        $"팟 오즈({potOdds}%) 대비 에퀴티({sim.Equity}%)와 {sim.Outs}개의 아웃츠가 뒷받침되므로 수익성 있는 콜입니다.",
-                        "콜"
-                    );
-                }
-            }
-        }
-
-        // 4. Weak / Marginal Hands
-        if (!facingBet)
-        {
-            return new StrategyAdvice(
-                ActionType.Check, "체크 (CHECK)", "#718096", potOdds, sim.Equity, ev,
-                "팟 컨트롤 (Pot Control)",
-                "약한 메이드 핸드 또는 쇼다운 가치가 부족하므로 체크하여 무료로 다음 스트리트를 봅니다.",
-                "체크"
-            );
-        }
-
-        if (sim.Equity < potOdds || ev < 0)
-        {
-            return new StrategyAdvice(
-                ActionType.Fold, "다이 (FOLD)", "#E53E3E", potOdds, sim.Equity, ev,
-                "역전 불리 (-EV 폴드 권장)",
-                $"요구 팟 오즈 {potOdds}%에 비해 승률({sim.Equity}%)이 너무 낮고 아웃츠({sim.Outs}개)가 부족합니다. 미련 없이 다이하세요.",
-                "폴드"
-            );
-        }
-
-        return new StrategyAdvice(
-            ActionType.Call, "콜 (CALL)", "#3182CE", potOdds, sim.Equity, ev,
-            "한계 콜 (Marginal Call)",
-            "팟 오즈와 근접하여 최소 방어 목적으로 1회 콜을 고려합니다.",
-            "콜"
-        );
+            CandidateActions = candidates.OrderByDescending(c => c.ExpectedValue).ToArray(),
+            Assumptions = assumptions.Distinct().ToArray(), IsActionable = true
+        };
     }
+
+    private static double? MinimumIncrement(TableState state, IReadOnlyList<ActionObservation> history, double call)
+    {
+        if (call == 0) return state.BigBlind is > 0 && double.IsFinite(state.BigBlind.Value) ? state.BigBlind : null;
+        if (HasAmbiguousAggression(history)) return null;
+        var aggressive = history.Where(h => h.Action is PlayerActionType.Bet or PlayerActionType.Raise or PlayerActionType.AllIn &&
+            h.Amount is > 0 && double.IsFinite(h.Amount.Value)).ToArray();
+        if (aggressive.Length > 0)
+        {
+            var last = aggressive[^1];
+            if (state.LastOpponentAction == PlayerActionType.Raise && last.Action != PlayerActionType.Raise) return null;
+            if (state.OpponentBetAmount is > 0 && double.IsFinite(state.OpponentBetAmount.Value) &&
+                Math.Abs(state.OpponentBetAmount.Value - last.Amount!.Value) > 1e-8) return null;
+            if (last.Action == PlayerActionType.Bet) return last.Amount;
+            double prior = aggressive.Take(aggressive.Length - 1).Select(h => h.Amount!.Value).DefaultIfEmpty(0).Max();
+            if (prior > 0 && last.Amount > prior) return last.Amount - prior;
+        }
+        if (state.LastOpponentAction == PlayerActionType.Bet && state.OpponentBetAmount is > 0 &&
+            double.IsFinite(state.OpponentBetAmount.Value)) return state.OpponentBetAmount;
+        return null;
+    }
+
+    private static bool HasAmbiguousAggression(IEnumerable<ActionObservation> history) => history
+        .Where(h => h.Action is PlayerActionType.Bet or PlayerActionType.Raise or PlayerActionType.AllIn)
+        .GroupBy(h => h.ObservedAtUtc).Any(group => group.Count() > 1);
+
+    private static StrategyAdvice Waiting(string reason, IEnumerable<string>? assumptions = null) =>
+        new(ActionType.Wait, "확인 대기", "#718096", 0, 0, 0, reason, reason, "미확인")
+        { Assumptions = (assumptions ?? Array.Empty<string>()).ToArray(), IsActionable = false };
 }

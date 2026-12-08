@@ -92,48 +92,29 @@ public partial class RegionSelectorOverlay : Window
             double physWidth = Math.Abs(p2.X - p1.X);
             double physHeight = Math.Abs(p2.Y - p1.Y);
 
-            RectF relativeRect;
-
-            if (_targetHwnd != IntPtr.Zero && ScreenCaptureService.GetWindowBounds(_targetHwnd, out var winRect) && winRect.Width > 0 && winRect.Height > 0)
+            Rect target;
+            if (_targetHwnd != IntPtr.Zero)
             {
-                float rx = (float)(physLeft - winRect.Left) / winRect.Width;
-                float ry = (float)(physTop - winRect.Top) / winRect.Height;
-                float rw = (float)physWidth / winRect.Width;
-                float rh = (float)physHeight / winRect.Height;
-
-                // Clamp to [0, 1]
-                rx = Math.Clamp(rx, 0f, 1f);
-                ry = Math.Clamp(ry, 0f, 1f);
-                rw = Math.Clamp(rw, 0.01f, 1f - rx);
-                rh = Math.Clamp(rh, 0.01f, 1f - ry);
-
-                relativeRect = new RectF(rx, ry, rw, rh);
+                if (!ScreenCaptureService.GetWindowBounds(_targetHwnd, out var bounds)) return;
+                target = new Rect(bounds.Left, bounds.Top, bounds.Width, bounds.Height);
             }
             else
             {
-                // Full Desktop mode (DPI aware)
-                var pOrigin = PointToScreen(new Point(0, 0));
-                var pMax = PointToScreen(new Point(SystemParameters.PrimaryScreenWidth, SystemParameters.PrimaryScreenHeight));
-                double totalPhysW = Math.Max(1, pMax.X - pOrigin.X);
-                double totalPhysH = Math.Max(1, pMax.Y - pOrigin.Y);
-
-                float rx = (float)(physLeft / totalPhysW);
-                float ry = (float)(physTop / totalPhysH);
-                float rw = (float)(physWidth / totalPhysW);
-                float rh = (float)(physHeight / totalPhysH);
-
-                rx = Math.Clamp(rx, 0f, 1f);
-                ry = Math.Clamp(ry, 0f, 1f);
-                rw = Math.Clamp(rw, 0.01f, 1f - rx);
-                rh = Math.Clamp(rh, 0.01f, 1f - ry);
-
-                relativeRect = new RectF(rx, ry, rw, rh);
+                target = new Rect(0, 0, GetSystemMetrics(0), GetSystemMetrics(1));
             }
-
+            if (!RegionGeometry.TryNormalize(new Rect(physLeft, physTop, physWidth, physHeight), target, out var relativeRect))
+            {
+                SelectionBox.Visibility = Visibility.Collapsed;
+                InstructionTitle.Text = "대상 창 안에 10픽셀 이상의 영역을 지정하세요.";
+                return;
+            }
             _onRegionSelected?.Invoke(relativeRect);
             Close();
         }
     }
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int index);
 
     private void Window_KeyDown(object sender, KeyEventArgs e)
     {

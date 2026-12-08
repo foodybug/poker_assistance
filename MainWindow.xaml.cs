@@ -27,9 +27,7 @@ public partial class MainWindow : Window
     private readonly ProfileManager _profileManager = new();
     private TurnDetector? _turnDetector;
     private readonly System.Windows.Threading.DispatcherTimer _periodicTimer = new();
-    private ulong _lastRegionsHash = 0;
-    private string _lastCardStateKey = "";
-    private List<Card> _currentHeroCards = new() { new(Rank.Ace, Suit.Spades), new(Rank.King, Suit.Hearts) };
+    private List<Card> _currentHeroCards = new();
     private List<Card> _currentBoardCards = new();
     private readonly List<(IntPtr Hwnd, string Title)> _detectedWindows = new();
 
@@ -73,11 +71,15 @@ public partial class MainWindow : Window
         try
         {
             LogStartup("Loading profile...");
-            _profileManager.LoadProfile();
+            if (!App.IsSmokeTest) _profileManager.LoadProfile();
+            PlatformComboBox.SelectedIndex = _profileManager.CurrentProfile.Name.Contains("Netmarble") ? 0 : _profileManager.CurrentProfile.Name.Contains("Winjoy") ? 1 : 2;
+            InitializeAnalysisControls();
+            if (App.IsSmokeTest) { LoadSmokeTestState(); return; }
             LogStartup("Initializing turn detector...");
             InitTurnDetector();
             LogStartup("Populating windows list...");
             PopulateWindowsList();
+            if (TargetWindowComboBox.SelectedIndex >= 0) _turnDetector?.SetTargetWindow(_detectedWindows[TargetWindowComboBox.SelectedIndex].Hwnd);
             LogStartup("Rendering cards...");
             RenderCards();
             LogStartup("Running analysis...");
@@ -105,6 +107,7 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             LogStartup($"[CRITICAL ERROR in MainWindow_Loaded] {ex}");
+            if (App.IsSmokeTest) throw;
             MessageBox.Show($"창 초기화 중 오류가 발생했습니다:\r\n{ex.Message}\r\n{ex.StackTrace}", "오류", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -119,6 +122,7 @@ public partial class MainWindow : Window
 
     private void InitTurnDetector()
     {
+        bool preserveTarget = _turnDetector != null;
         IntPtr currentHwnd = _turnDetector?.TargetHwnd ?? IntPtr.Zero;
         double currentThresh = _turnDetector?.Threshold ?? 0.020;
 
@@ -128,7 +132,7 @@ public partial class MainWindow : Window
             Threshold = currentThresh
         };
 
-        if (currentHwnd != IntPtr.Zero)
+        if (preserveTarget)
         {
             _turnDetector.SetTargetWindow(currentHwnd);
         }
@@ -183,6 +187,7 @@ public partial class MainWindow : Window
 
         var selected = _detectedWindows[TargetWindowComboBox.SelectedIndex];
         _turnDetector?.SetTargetWindow(selected.Hwnd);
+        ResetObservedState();
         RefreshInspectors();
     }
 
@@ -229,56 +234,22 @@ public partial class MainWindow : Window
     // ==========================================
     private void SetHeroRegion_Click(object sender, RoutedEventArgs e)
     {
-        var targetHwnd = _turnDetector?.TargetHwnd ?? IntPtr.Zero;
-        var overlay = new RegionSelectorOverlay("내 카드 영역 (두 장의 카드)", targetHwnd, Color.FromRgb(59, 130, 246), rect =>
-        {
-            _profileManager.CurrentProfile.HeroCardsRegion = rect;
-            _profileManager.SaveProfile();
-            RereadCards_Click(this, new RoutedEventArgs());
-            RefreshInspectors();
-            MessageBox.Show($"내 카드 영역이 저장되었습니다.\n(X: {rect.X:P0}, Y: {rect.Y:P0}, W: {rect.Width:P0}, H: {rect.Height:P0})", "영역 설정 완료", MessageBoxButton.OK, MessageBoxImage.Information);
-        });
-        overlay.Show();
+        OpenRegionSelector("내 카드 두 장", Color.FromRgb(59, 130, 246), rect => _profileManager.CurrentProfile.HeroCardsRegion = rect);
     }
 
     private void SetBoardRegion_Click(object sender, RoutedEventArgs e)
     {
-        var targetHwnd = _turnDetector?.TargetHwnd ?? IntPtr.Zero;
-        var overlay = new RegionSelectorOverlay("보드 카드 영역 (커뮤니티 카드 5장)", targetHwnd, Color.FromRgb(16, 185, 129), rect =>
-        {
-            _profileManager.CurrentProfile.BoardCardsRegion = rect;
-            _profileManager.SaveProfile();
-            RereadCards_Click(this, new RoutedEventArgs());
-            RefreshInspectors();
-            MessageBox.Show($"보드 카드 영역이 저장되었습니다.\n(X: {rect.X:P0}, Y: {rect.Y:P0}, W: {rect.Width:P0}, H: {rect.Height:P0})", "영역 설정 완료", MessageBoxButton.OK, MessageBoxImage.Information);
-        });
-        overlay.Show();
+        OpenRegionSelector("커뮤니티 카드 다섯 슬롯 전체", Color.FromRgb(16, 185, 129), rect => _profileManager.CurrentProfile.BoardCardsRegion = rect);
     }
 
     private void SetTimerRegion_Click(object sender, RoutedEventArgs e)
     {
-        var targetHwnd = _turnDetector?.TargetHwnd ?? IntPtr.Zero;
-        var overlay = new RegionSelectorOverlay("타이머/게이지 영역 (내 턴 표시)", targetHwnd, Color.FromRgb(239, 68, 68), rect =>
-        {
-            _profileManager.CurrentProfile.TimerGaugeRegion = rect;
-            _profileManager.SaveProfile();
-            RefreshInspectors();
-            MessageBox.Show($"타이머 영역이 저장되었습니다.\n(X: {rect.X:P0}, Y: {rect.Y:P0}, W: {rect.Width:P0}, H: {rect.Height:P0})", "영역 설정 완료", MessageBoxButton.OK, MessageBoxImage.Information);
-        });
-        overlay.Show();
+        OpenRegionSelector("내 턴 타이머 / 게이지", Color.FromRgb(239, 68, 68), rect => _profileManager.CurrentProfile.TimerGaugeRegion = rect);
     }
 
     private void SetPotRegion_Click(object sender, RoutedEventArgs e)
     {
-        var targetHwnd = _turnDetector?.TargetHwnd ?? IntPtr.Zero;
-        var overlay = new RegionSelectorOverlay("팟 금액 영역 (현재 팟 크기)", targetHwnd, Color.FromRgb(245, 158, 11), rect =>
-        {
-            _profileManager.CurrentProfile.PotRegion = rect;
-            _profileManager.SaveProfile();
-            RefreshInspectors();
-            MessageBox.Show($"팟 금액 영역이 저장되었습니다.\n(X: {rect.X:P0}, Y: {rect.Y:P0}, W: {rect.Width:P0}, H: {rect.Height:P0})", "영역 설정 완료", MessageBoxButton.OK, MessageBoxImage.Information);
-        });
-        overlay.Show();
+        OpenRegionSelector("상대 베팅을 포함한 현재 팟", Color.FromRgb(245, 158, 11), rect => _profileManager.CurrentProfile.PotRegion = rect);
     }
 
     // ==========================================
@@ -310,91 +281,10 @@ public partial class MainWindow : Window
 
     public void ExecutePeriodicUpdate()
     {
-        try
-        {
-            if (_turnDetector == null) return;
-            using var fullBmp = _turnDetector.CaptureCurrentTarget();
-            if (fullBmp == null) return;
-
-            var profile = _profileManager.CurrentProfile;
-
-            // 1. Crop current live regions for hash change detection
-            using var heroBmp = ScreenCaptureService.CropRegion(fullBmp, profile.HeroCardsRegion.X, profile.HeroCardsRegion.Y, profile.HeroCardsRegion.Width, profile.HeroCardsRegion.Height);
-            using var boardBmp = ScreenCaptureService.CropRegion(fullBmp, profile.BoardCardsRegion.X, profile.BoardCardsRegion.Y, profile.BoardCardsRegion.Width, profile.BoardCardsRegion.Height);
-            using var potBmp = ScreenCaptureService.CropRegion(fullBmp, profile.PotRegion.X, profile.PotRegion.Y, profile.PotRegion.Width, profile.PotRegion.Height);
-
-            ulong currentHash = ComputeRegionsSampleHash(heroBmp, boardBmp, potBmp);
-            bool regionsChanged = (currentHash != _lastRegionsHash);
-
-            var result = CardRecognitionEngine.RecognizeTableState(fullBmp, profile);
-
-            // Always update Live Previews with current frame so viewer is real-time
-            RefreshInspectorsWithFrame(fullBmp, result);
-
-            string currentCardKey = $"{string.Join(",", result.HeroCards)}|{string.Join(",", result.BoardCards)}|{result.PotAmount.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)}";
-            string timeStr = DateTime.Now.ToString("HH:mm:ss");
-
-            // ⭐ 실시간 영역에 시각적 변화가 없거나 카드/팟 인식 결과가 동일한 경우 무거운 몬테카를로 계산 패스
-            if (!regionsChanged && currentCardKey == _lastCardStateKey && _lastCardStateKey != "")
-            {
-                PeriodicStatusText.Text = $"⏱️ 1초 주기 감시 중 [{timeStr}] (영역 변화 없음 - 계산 패스)";
-                PeriodicStatusText.Foreground = new SolidColorBrush(Color.FromRgb(148, 163, 184));
-                return;
-            }
-
-            _lastRegionsHash = currentHash;
-            _lastCardStateKey = currentCardKey;
-
-            // 2. Update Hero Cards
-            if (result.HeroCards.Count >= 2)
-            {
-                _currentHeroCards = result.HeroCards;
-                HeroCardStatusText.Text = $"내 카드: {string.Join(" ", _currentHeroCards.Select(c => c.DisplayText))} (인식 성공)";
-                HeroCardStatusText.Foreground = new SolidColorBrush(Color.FromRgb(52, 211, 153));
-            }
-            else if (result.HeroCards.Count == 1)
-            {
-                _currentHeroCards.Clear();
-                HeroCardStatusText.Text = $"내 카드 1장 감지: {result.HeroCards[0].DisplayText} (영역 보정 권장)";
-                HeroCardStatusText.Foreground = new SolidColorBrush(Color.FromRgb(251, 191, 36));
-            }
-            else
-            {
-                _currentHeroCards.Clear();
-                HeroCardStatusText.Text = result.StatusMessage;
-                HeroCardStatusText.Foreground = new SolidColorBrush(Color.FromRgb(248, 113, 113));
-            }
-
-            // 3. Update Board Cards (Texas Hold'em: Flop 3, Turn 4, River 5, Preflop 0)
-            if (result.BoardCards.Count >= 3)
-            {
-                _currentBoardCards = result.BoardCards;
-            }
-            else
-            {
-                _currentBoardCards.Clear();
-            }
-
-            // 3.5 Update Pot Size if recognized (> 0)
-            if (result.PotAmount > 0)
-            {
-                PotSizeInput.Text = result.PotAmount % 1 != 0 
-                    ? result.PotAmount.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) 
-                    : (result.PotAmount < 1000 ? result.PotAmount.ToString("0", System.Globalization.CultureInfo.InvariantCulture) : result.PotAmount.ToString("N0", System.Globalization.CultureInfo.InvariantCulture));
-            }
-
-            // 4. Render Cards and Run Analysis
-            RenderCards();
-            RunAnalysis();
-
-            // 5. Update Status Timestamp
-            PeriodicStatusText.Text = $"⚡ 1초 주기 갱신 완료 [{timeStr}] (카드/팟 변화 ➔ 계산 완료)";
-            PeriodicStatusText.Foreground = new SolidColorBrush(Color.FromRgb(52, 211, 153));
-        }
-        catch (Exception ex)
-        {
-            LogStartup($"[ExecutePeriodicUpdate Error] {ex}");
-        }
+        if (_closing) return;
+        if (DateTime.UtcNow - _latestState.ObservedAtUtc > TimeSpan.FromSeconds(5) && ManualCardsCheck.IsChecked != true)
+            ShowWaiting("화면 정보가 오래되어 재확인 중입니다.");
+        _ = CaptureAndAnalyzeAsync();
     }
 
     private static ulong ComputeRegionsSampleHash(Bitmap heroBmp, Bitmap boardBmp, Bitmap potBmp)
@@ -432,71 +322,16 @@ public partial class MainWindow : Window
 
     private void RefreshInspectors()
     {
-        try
-        {
-            if (_turnDetector == null) return;
-            using var fullBmp = _turnDetector.CaptureCurrentTarget();
-            if (fullBmp == null) return;
-            RefreshInspectorsWithFrame(fullBmp);
-        }
-        catch (Exception ex)
-        {
-            LogStartup($"[RefreshInspectors Error] {ex}");
-        }
+        if (IsLoaded && !_closing) _ = CaptureAndAnalyzeAsync();
     }
 
     private void RefreshInspectorsWithFrame(Bitmap fullBmp, CardRecognitionEngine.RecognitionResult? recogResult = null)
     {
         var profile = _profileManager.CurrentProfile;
-
-        // 1. Hero Crop
-        using (var heroBmp = ScreenCaptureService.CropRegion(fullBmp, profile.HeroCardsRegion.X, profile.HeroCardsRegion.Y, profile.HeroCardsRegion.Width, profile.HeroCardsRegion.Height))
-        {
-            HeroPreviewImage.Source = BitmapToBitmapSource(heroBmp);
-            var (detected, diag) = CardRecognitionEngine.DetectHeroCardsWithDiag(heroBmp);
-            HeroInspectText.Text = detected.Count > 0 ? $"감지: {string.Join(" ", detected)}" : $"미감지 ({diag})";
-            HeroInspectText.Foreground = detected.Count >= 2 ? new SolidColorBrush(Color.FromRgb(52, 211, 153)) : new SolidColorBrush(Color.FromRgb(248, 113, 113));
-        }
-
-        // 2. Board Crop
-        using (var boardBmp = ScreenCaptureService.CropRegion(fullBmp, profile.BoardCardsRegion.X, profile.BoardCardsRegion.Y, profile.BoardCardsRegion.Width, profile.BoardCardsRegion.Height))
-        {
-            BoardPreviewImage.Source = BitmapToBitmapSource(boardBmp);
-            var detected = recogResult?.BoardCards ?? CardRecognitionEngine.DetectBoardCards(boardBmp);
-            BoardInspectText.Text = detected.Count >= 3 ? $"보드 ({detected.Count}장): {string.Join(" ", detected)}" : "보드 비어있음 (프리플랍)";
-            BoardInspectText.Foreground = detected.Count >= 3 ? new SolidColorBrush(Color.FromRgb(52, 211, 153)) : new SolidColorBrush(Color.FromRgb(148, 163, 184));
-        }
-
-        // 3. Timer Crop
-        using (var timerBmp = ScreenCaptureService.CropRegion(fullBmp, profile.TimerGaugeRegion.X, profile.TimerGaugeRegion.Y, profile.TimerGaugeRegion.Width, profile.TimerGaugeRegion.Height))
-        {
-            GaugePreviewImage.Source = BitmapToBitmapSource(timerBmp);
-            TimerInspectText.Text = "타이머 영역 실시간";
-        }
-
-        // 4. Pot Crop
-        using (var potBmp = ScreenCaptureService.CropRegion(fullBmp, profile.PotRegion.X, profile.PotRegion.Y, profile.PotRegion.Width, profile.PotRegion.Height))
-        {
-            PotPreviewImage.Source = BitmapToBitmapSource(potBmp);
-            var potResult = recogResult != null && recogResult.PotAmount > 0
-                ? new PotRecognitionEngine.PotResult(recogResult.PotAmount, "", 1.0)
-                : PotRecognitionEngine.RecognizePot(potBmp);
-
-            if (potResult.Amount > 0)
-            {
-                string displayAmount = potResult.Amount % 1 != 0 
-                    ? potResult.Amount.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) 
-                    : (potResult.Amount < 1000 ? potResult.Amount.ToString("0", System.Globalization.CultureInfo.InvariantCulture) : potResult.Amount.ToString("N0", System.Globalization.CultureInfo.InvariantCulture));
-                string unitSuffix = potResult.RawText.Contains("bb", StringComparison.OrdinalIgnoreCase) ? " BB" : "";
-                PotInspectText.Text = $"팟: {displayAmount}{unitSuffix} (인식 완료)";
-                PotInspectText.Foreground = new SolidColorBrush(Color.FromRgb(52, 211, 153));
-            }
-            else
-            {
-                PotInspectText.Text = "팟 감시 중 (수동 입력값 유지)";
-                PotInspectText.Foreground = new SolidColorBrush(Color.FromRgb(148, 163, 184));
-            }
-        }
+        HeroPreviewImage.Source = CropPreview(fullBmp, profile.HeroCardsRegion);
+        BoardPreviewImage.Source = CropPreview(fullBmp, profile.BoardCardsRegion);
+        GaugePreviewImage.Source = CropPreview(fullBmp, profile.TimerGaugeRegion);
+        PotPreviewImage.Source = CropPreview(fullBmp, profile.PotRegion);
     }
 
     // ==========================================
@@ -522,34 +357,21 @@ public partial class MainWindow : Window
 
     private void OnTurnSampleUpdated(Bitmap? previewBmp, double score, double threshold, bool isTriggered)
     {
-        Dispatcher.Invoke(() =>
+        BitmapSource? image = null;
+        if (previewBmp != null)
         {
+            using (previewBmp) { image = BitmapToBitmapSource(previewBmp); image?.Freeze(); }
+        }
+        if (_closing) return;
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (_closing) return;
             ActivityScoreText.Text = $"활동도: {score * 100:F1}% / 기준: {threshold * 100:F1}%";
             ActivityProgressBar.Maximum = Math.Max(10, threshold * 150);
             ActivityProgressBar.Value = Math.Min(ActivityProgressBar.Maximum, score * 100);
-
-            if (isTriggered)
-            {
-                ActivityProgressBar.Foreground = new SolidColorBrush(Color.FromRgb(52, 211, 153)); // Emerald
-            }
-            else
-            {
-                ActivityProgressBar.Foreground = new SolidColorBrush(Color.FromRgb(56, 189, 248)); // Sky Blue
-            }
-
-            if (previewBmp != null)
-            {
-                try
-                {
-                    GaugePreviewImage.Source = BitmapToBitmapSource(previewBmp);
-                }
-                catch { }
-                finally
-                {
-                    previewBmp.Dispose();
-                }
-            }
-        });
+            ActivityProgressBar.Foreground = isTriggered ? Brushes.LightGreen : Brushes.DeepSkyBlue;
+            if (image != null) GaugePreviewImage.Source = image;
+        }));
     }
 
     private static BitmapSource? BitmapToBitmapSource(Bitmap? bmp)
@@ -582,123 +404,40 @@ public partial class MainWindow : Window
 
     private void OnTurnStarted(Bitmap frame)
     {
-        Dispatcher.Invoke(() =>
+        DateTime capturedAtUtc = DateTime.UtcNow;
+        if (_closing) { frame.Dispose(); return; }
+        Dispatcher.BeginInvoke(new Action(() =>
         {
+            if (_closing) { frame.Dispose(); return; }
             TurnStatusBorder.Background = new SolidColorBrush(Color.FromRgb(6, 78, 59));
-            TurnPulseDot.Fill = new SolidColorBrush(Color.FromRgb(52, 211, 153));
-            TurnStatusText.Text = "🔔 내 턴 감지됨! (즉시 분석 완료)";
-            TurnStatusText.Foreground = new SolidColorBrush(Color.FromRgb(52, 211, 153));
-            GaugePercentText.Text = "내 턴 진행 중";
-
-            // Vision recognition
-            var result = CardRecognitionEngine.RecognizeTableState(frame, _profileManager.CurrentProfile);
-            if (result.HeroCards.Count >= 2)
-            {
-                _currentHeroCards = result.HeroCards;
-                HeroCardStatusText.Text = $"내 카드: {string.Join(" ", _currentHeroCards.Select(c => c.DisplayText))} (자동 인식)";
-                HeroCardStatusText.Foreground = new SolidColorBrush(Color.FromRgb(52, 211, 153));
-            }
-            else
-            {
-                _currentHeroCards.Clear();
-                HeroCardStatusText.Text = result.StatusMessage;
-            }
-
-            if (result.BoardCards.Count >= 3)
-            {
-                _currentBoardCards = result.BoardCards;
-            }
-            else
-            {
-                _currentBoardCards.Clear();
-            }
-
-            if (result.PotAmount > 0)
-            {
-                PotSizeInput.Text = result.PotAmount % 1 != 0 
-                    ? result.PotAmount.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) 
-                    : (result.PotAmount < 1000 ? result.PotAmount.ToString("0", System.Globalization.CultureInfo.InvariantCulture) : result.PotAmount.ToString("N0", System.Globalization.CultureInfo.InvariantCulture));
-            }
-
-            RenderCards();
-            RunAnalysis();
-            RefreshInspectorsWithFrame(frame, result);
-
-            frame.Dispose();
-        });
+            TurnPulseDot.Fill = Brushes.LightGreen;
+            TurnStatusText.Text = "내 턴 관측 · 화면 분석 중";
+            GaugePercentText.Text = "내 턴";
+            _ = CaptureAndAnalyzeAsync(false, frame, capturedAtUtc);
+        }));
     }
 
     private void OnTurnEnded()
     {
-        Dispatcher.Invoke(() =>
+        if (_closing) return;
+        Dispatcher.BeginInvoke(new Action(() =>
         {
+            if (_closing) return;
+            if (_manualSession) return;
+            _latestState = _latestState with { IsHeroTurn = false };
+            _requestVersion++;
+            _manualSession = false;
             TurnStatusBorder.Background = new SolidColorBrush(Color.FromRgb(31, 41, 55));
-            TurnPulseDot.Fill = new SolidColorBrush(Color.FromRgb(107, 114, 128));
-            TurnStatusText.Text = "대기 중 (하단 중앙 타이머 감시 중)";
-            TurnStatusText.Foreground = new SolidColorBrush(Color.FromRgb(156, 163, 175));
-            GaugePercentText.Text = "감시 중";
-        });
+            TurnPulseDot.Fill = Brushes.SlateGray;
+            TurnStatusText.Text = "상대 턴 / 내 턴 재확인 중";
+            GaugePercentText.Text = "대기";
+            ShowWaiting("내 턴이 확인되면 추천을 갱신합니다. 수동 분석 버튼으로 현재 상태를 비교할 수 있습니다.");
+        }));
     }
 
     private void RunAnalysis()
     {
-        double potSize = PotRecognitionEngine.ParseNormalizedNumber(PotSizeInput.Text);
-        if (potSize <= 0) potSize = 2000;
-
-        double callAmount = PotRecognitionEngine.ParseNormalizedNumber(CallAmountInput.Text);
-        if (callAmount <= 0) callAmount = 400;
-
-        Position pos = Position.BTN;
-        if (PositionComboBox.SelectedItem is ComboBoxItem item && Enum.TryParse<Position>(item.Content.ToString(), out var parsedPos))
-        {
-            pos = parsedPos;
-        }
-
-        // 1. Run Monte Carlo simulation (5,000 iterations in ~15ms)
-        var sim = MonteCarloSimulator.Run(_currentHeroCards, _currentBoardCards, opponentCount: 1, simulations: 5000);
-
-        // 2. Evaluate GTO Action
-        var advice = GtoStrategyEngine.EvaluateAction(_currentHeroCards, _currentBoardCards, sim, potSize, callAmount, pos);
-
-        // 3. Update UI Elements
-        ActionTypeText.Text = advice.ActionNameKr;
-        ActionTypeText.Foreground = (Brush)new BrushConverter().ConvertFromString(advice.ActionColorHex)!;
-        ActionBadgeBorder.BorderBrush = (Brush)new BrushConverter().ConvertFromString(advice.ActionColorHex)!;
-
-        // EV Chip
-        string evStr = advice.ExpectedValue % 1 != 0 
-            ? advice.ExpectedValue.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) 
-            : (Math.Abs(advice.ExpectedValue) < 1000 ? advice.ExpectedValue.ToString("0", System.Globalization.CultureInfo.InvariantCulture) : advice.ExpectedValue.ToString("N0", System.Globalization.CultureInfo.InvariantCulture));
-        EvChipText.Text = $"EV {(advice.ExpectedValue >= 0 ? "+" : "")}{evStr}";
-        if (advice.ExpectedValue >= 0)
-        {
-            EvChipBorder.Background = new SolidColorBrush(Color.FromRgb(6, 78, 59));
-            EvChipText.Foreground = new SolidColorBrush(Color.FromRgb(52, 211, 153));
-        }
-        else
-        {
-            EvChipBorder.Background = new SolidColorBrush(Color.FromRgb(127, 29, 29));
-            EvChipText.Foreground = new SolidColorBrush(Color.FromRgb(248, 113, 113));
-        }
-
-        BetSizeText.Text = advice.BetSizingRecommendation;
-        HeroHandTitleText.Text = $"[{sim.HeroCurrentHand}]";
-
-        // Progress Bars & Percentages
-        EquityText.Text = $"{sim.Equity:F1}%";
-        EquityProgressBar.Value = Math.Clamp(sim.Equity, 0, 100);
-
-        PotOddsText.Text = $"{advice.PotOdds:F1}%";
-        PotOddsProgressBar.Value = Math.Clamp(advice.PotOdds, 0, 100);
-
-        WinRateText.Text = $"{sim.WinRate:F1}%";
-        TieRateText.Text = $"{sim.TieRate:F1}%";
-        LossRateText.Text = $"{sim.LossRate:F1}%";
-        OutsText.Text = $"{sim.Outs}개";
-
-        // Tactical Description
-        BoardTextureText.Text = sim.BoardTexture;
-        TacticalReasonText.Text = $"{advice.SummaryReason}\n\n{advice.TacticalDetails}";
+        AnalyzeCurrentInputs();
     }
 
     private void RenderCards()
@@ -829,12 +568,14 @@ public partial class MainWindow : Window
             if (selected.Count >= 2)
             {
                 _currentHeroCards = selected.Take(2).ToList();
+                ManualCardsCheck.IsChecked = true;
+                ResetObservedState();
                 HeroCardStatusText.Text = $"내 카드 직접 지정: {string.Join(" ", _currentHeroCards.Select(c => c.DisplayText))}";
                 HeroCardStatusText.Foreground = new SolidColorBrush(Color.FromRgb(96, 165, 250));
                 RenderCards();
                 RunAnalysis();
             }
-        });
+        }, _currentBoardCards);
         picker.Owner = this;
         picker.ShowDialog();
     }
@@ -844,9 +585,11 @@ public partial class MainWindow : Window
         var picker = new CardPickerWindow(_currentBoardCards, 5, selected =>
         {
             _currentBoardCards = selected;
+            ManualCardsCheck.IsChecked = true;
+            ResetObservedState();
             RenderCards();
             RunAnalysis();
-        });
+        }, _currentHeroCards);
         picker.Owner = this;
         picker.ShowDialog();
     }
@@ -868,6 +611,11 @@ public partial class MainWindow : Window
             _profileManager.CurrentProfile = ProfileManager.GetCustomPreset();
         }
 
+        _applyingInputs = true;
+        if (BigBlindDisplayCheck.IsChecked != _profileManager.CurrentProfile.AmountsDisplayedInBigBlinds) ClearAmountInputs();
+        BigBlindDisplayCheck.IsChecked = _profileManager.CurrentProfile.AmountsDisplayedInBigBlinds;
+        _applyingInputs = false;
+        ResetObservedState();
         InitTurnDetector();
         RefreshInspectors();
     }
@@ -888,28 +636,48 @@ public partial class MainWindow : Window
 
     private void ManualCapture_Click(object sender, RoutedEventArgs e)
     {
-        _turnDetector?.ForceTrigger();
+        _manualSession = true;
+        if (ManualCardsCheck.IsChecked == true && ManualContextCheck.IsChecked == true) RunAnalysis();
+        else _ = CaptureAndAnalyzeAsync(true);
     }
 
     private void Calibration_Click(object sender, RoutedEventArgs e)
     {
-        var calib = new CalibrationWindow(_profileManager.CurrentProfile, updated =>
+        bool periodic = _periodicTimer.IsEnabled;
+        bool monitoring = _turnDetector?.IsMonitoring == true;
+        _periodicTimer.Stop();
+        _turnDetector?.StopMonitoring();
+        ResetObservedState();
+        try
         {
-            _profileManager.CurrentProfile = updated;
-            _profileManager.SaveProfile();
-            InitTurnDetector();
+            var calib = new CalibrationWindow(_profileManager.CurrentProfile, updated =>
+            {
+                _profileManager.CurrentProfile = updated;
+                _profileManager.SaveProfile();
+                ResetObservedState();
+                InitTurnDetector();
+            });
+            calib.SetCaptureTarget(_turnDetector?.TargetHwnd ?? IntPtr.Zero);
+            calib.Owner = this;
+            calib.ShowDialog();
+        }
+        finally
+        {
+            if (periodic) _periodicTimer.Start();
+            if (monitoring) _turnDetector?.StartMonitoring();
             RefreshInspectors();
-        });
-        calib.Owner = this;
-        calib.ShowDialog();
+        }
     }
 
     private void PotSettings_Changed(object sender, RoutedEventArgs e)
     {
-        if (IsLoaded)
-        {
-            RunAnalysis();
-        }
+        if (!IsLoaded || _closing || _applyingInputs || ManualContextCheck == null) return;
+        _applyingInputs = true;
+        ManualContextCheck.IsChecked = true;
+        _applyingInputs = false;
+        _requestVersion++;
+        _inputDebounce.Stop();
+        _inputDebounce.Start();
     }
 
     private void DragWindow()
@@ -960,8 +728,17 @@ public partial class MainWindow : Window
 
     private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
+        _closing = true;
+        _requestVersion++;
+        _inputDebounce.Stop();
+        _freshnessTimer.Stop();
         _periodicTimer.Stop();
         _turnDetector?.Dispose();
+        _ = Task.Run(async () =>
+        {
+            await _captureGate.WaitAsync();
+            try { _contextRecognition.Dispose(); } finally { _captureGate.Release(); }
+        });
     }
 
     private static bool IsAutoStartEnabled()

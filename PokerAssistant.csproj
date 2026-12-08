@@ -16,14 +16,19 @@
     <PackageReference Include="OpenCvSharp4.runtime.win" Version="4.10.0.20241108" />
     <PackageReference Include="OpenCvSharp4.WpfExtensions" Version="4.10.0.20241108" />
     <PackageReference Include="Microsoft.ML" Version="5.0.0" />
+    <PackageReference Include="Tesseract" Version="5.2.0" />
   </ItemGroup>
 
   <!-- Assets/Models 폴더를 빌드 출력에 포함 -->
   <ItemGroup>
     <Content Include="Assets\Models\**" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\Ocr\**" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <Target Name="PostBuild" AfterTargets="PostBuildEvent">
-    <Exec Command="xcopy /y /d &quot;$(TargetDir)*.*&quot; &quot;$(ProjectDir)&quot; &gt;nul 2&gt;&amp;1 &amp; xcopy /y /e /d &quot;$(TargetDir)runtimes&quot; &quot;$(ProjectDir)runtimes\&quot; &gt;nul 2&gt;&amp;1" ContinueOnError="true" />
+    <ItemGroup>
+      <RootRuntimeFile Include="$(TargetDir)**\*.dll;$(TargetDir)*.exe;$(TargetDir)*.pdb;$(TargetDir)*.deps.json;$(TargetDir)*.runtimeconfig.json" />
+    </ItemGroup>
+    <Copy SourceFiles="@(RootRuntimeFile)" DestinationFiles="@(RootRuntimeFile->'$(ProjectDir)%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
   </Target>
 </Project>

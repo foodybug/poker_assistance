@@ -21,7 +21,16 @@ public class CardRecognitionEngine
         bool BoardDetected,
         string StatusMessage,
         string DiagnosticDetails
-    );
+    )
+    {
+        public double HeroConfidence { get; init; }
+        public double BoardConfidence { get; init; }
+        public double PotConfidence { get; init; }
+        public bool IsValid { get; init; }
+    }
+
+    public record CardDetection(List<Card> Cards, double Confidence, bool IsComplete, string Diagnostics);
+    private record CardObservation(Card? Card, double Confidence, bool HasEvidence, string Diagnostic);
 
     // Standardized 32x32 Aspect-Ratio Preserved Templates for all 13 ranks and 4 suits (폴백용)
     private static readonly Dictionary<Rank, List<Mat>> RankTemplates = GenerateStandardRankTemplates();
@@ -78,15 +87,21 @@ public class CardRecognitionEngine
                 profile.PotRegion.Height
             );
 
-            var (hCards, hDiag) = DetectHeroCardsWithDiag(heroBmp);
-            heroCards = hCards;
-            diag = hDiag;
+            var hero = DetectHeroCardsDetailed(heroBmp);
+            heroCards = hero.Cards;
+            diag = hero.Diagnostics;
 
             bool heroDetected = heroCards.Count >= 2;
-            boardCards = DetectBoardCards(boardBmp);
+            var board = DetectBoardCardsDetailed(boardBmp);
+            boardCards = board.Cards;
+            diag += " | " + board.Diagnostics;
             bool boardDetected = boardCards.Count >= 3;
 
-            double potAmount = EstimatePotAmount(potBmp);
+            var pot = PotRecognitionEngine.RecognizePot(potBmp);
+            double potAmount = pot.Amount;
+            bool uniqueCards = heroCards.Concat(boardCards).Distinct().Count() == heroCards.Count + boardCards.Count;
+            bool valid = hero.IsComplete && board.IsComplete && uniqueCards;
+            if (!uniqueCards) diag += " | 동일 카드 중복: 분석 보류";
 
             if (heroDetected)
             {
@@ -109,14 +124,20 @@ public class CardRecognitionEngine
                 status = "내 카드 미인식. [🎴 내 카드 지정] 버튼으로 카드 2장을 드래그해주세요.";
             }
 
-            return new RecognitionResult(heroCards, boardCards, potAmount, 0, heroDetected, boardDetected, status, diag);
+            return new RecognitionResult(heroCards, boardCards, potAmount, 0, heroDetected, boardDetected, status, diag)
+            {
+                HeroConfidence = hero.Confidence,
+                BoardConfidence = board.Confidence,
+                PotConfidence = pot.Confidence,
+                IsValid = valid
+            };
         }
         catch (Exception ex)
         {
             return new RecognitionResult(
                 new List<Card>(),
                 new List<Card>(),
-                2000, 0, false, false,
+                0, 0, false, false,
                 $"인식 오류: {ex.Message}",
                 ex.ToString()
             );
@@ -125,10 +146,16 @@ public class CardRecognitionEngine
 
     public static (List<Card> Cards, string Diagnostics) DetectHeroCardsWithDiag(System.Drawing.Bitmap heroBmp)
     {
+        var detection = DetectHeroCardsDetailed(heroBmp);
+        return (detection.Cards, detection.Diagnostics);
+    }
+
+    public static CardDetection DetectHeroCardsDetailed(System.Drawing.Bitmap heroBmp)
+    {
         var cards = new List<Card>();
         if (heroBmp.Width < 20 || heroBmp.Height < 20)
         {
-            return (cards, $"해상도 부족: {heroBmp.Width}x{heroBmp.Height}");
+            return new(cards, 0, false, $"해상도 부족: {heroBmp.Width}x{heroBmp.Height}");
         }
 
         using var srcMat = BitmapConverter.ToMat(heroBmp);
@@ -137,17 +164,19 @@ public class CardRecognitionEngine
 
         // Hero Card 1 search zone: Left 55%
         using var c1Mat = new Mat(srcMat, new Rect(0, 0, (int)(w * 0.55), (int)(h * 0.95)));
-        var (c1, d1) = ExtractCardFromMat(c1Mat, "C1");
-        if (c1.HasValue) cards.Add(c1.Value);
+        var c1 = ExtractCardFromMat(c1Mat, "C1");
+        if (c1.Card.HasValue) cards.Add(c1.Card.Value);
 
         // Hero Card 2 search zone: Right 60% (from 40% to 100%)
         int c2Left = (int)(w * 0.40);
         using var c2Mat = new Mat(srcMat, new Rect(c2Left, 0, w - c2Left, (int)(h * 0.95)));
-        var (c2, d2) = ExtractCardFromMat(c2Mat, "C2");
-        if (c2.HasValue) cards.Add(c2.Value);
+        var c2 = ExtractCardFromMat(c2Mat, "C2");
+        if (c2.Card.HasValue) cards.Add(c2.Card.Value);
 
-        string fullDiag = $"[Vision Engine {w}x{h}] {d1} | {d2}";
-        return (cards, fullDiag);
+        bool complete = cards.Count == 2 && cards.Distinct().Count() == 2;
+        string fullDiag = $"[Vision Engine {w}x{h}] {c1.Diagnostic} | {c2.Diagnostic}";
+        if (cards.Count == 2 && !complete) fullDiag += " | 내 카드 중복";
+        return new(cards, complete ? Math.Min(c1.Confidence, c2.Confidence) : 0, complete, fullDiag);
     }
 
     public static List<Card> DetectHeroCards(System.Drawing.Bitmap heroBmp)
@@ -156,9 +185,13 @@ public class CardRecognitionEngine
     }
 
     public static List<Card> DetectBoardCards(System.Drawing.Bitmap boardBmp)
+        => DetectBoardCardsDetailed(boardBmp).Cards;
+
+    public static CardDetection DetectBoardCardsDetailed(System.Drawing.Bitmap boardBmp)
     {
         var cards = new List<Card>();
-        if (boardBmp.Width < 50 || boardBmp.Height < 20) return cards;
+        if (boardBmp.Width < 50 || boardBmp.Height < 20) return new(cards, 0, false, "보드 영역 해상도 부족");
+        var observations = new List<CardObservation>();
 
         using var srcMat = BitmapConverter.ToMat(boardBmp);
         int w = srcMat.Width;
@@ -168,32 +201,35 @@ public class CardRecognitionEngine
         for (int i = 0; i < 5; i++)
         {
             int left = i * slotWidth;
-            int right = Math.Min(w - 1, (i + 1) * slotWidth);
-            int slotW = right - left + 1;
+            int right = i == 4 ? w : (i + 1) * slotWidth;
+            int slotW = right - left;
             if (slotW < 14) continue;
 
             using var slotMat = new Mat(srcMat, new Rect(left, 0, slotW, (int)(h * 0.95)));
-            var (card, _) = ExtractCardFromMat(slotMat, $"B{i + 1}");
-            if (card.HasValue) cards.Add(card.Value);
+            var observation = ExtractCardFromMat(slotMat, $"B{i + 1}");
+            observations.Add(observation);
+            if (observation.Card.HasValue) cards.Add(observation.Card.Value);
         }
 
-        if (cards.Count < 3)
-        {
-            cards.Clear();
-        }
-
-        return cards;
+        bool contiguous = observations.Take(cards.Count).All(x => x.Card.HasValue);
+        bool complete = (cards.Count == 0 || cards.Count is >= 3 and <= 5) && contiguous &&
+            cards.Distinct().Count() == cards.Count && observations.All(x => x.Card.HasValue || !x.HasEvidence);
+        double confidence = !complete ? 0 : cards.Count == 0 ? 1 : observations.Where(x => x.Card.HasValue).Min(x => x.Confidence);
+        string diagnostics = string.Join(" | ", observations.Select(x => x.Diagnostic));
+        if (!complete) diagnostics += " | 보드 부분 인식/중복: 분석 보류";
+        return new(cards, confidence, complete, diagnostics);
     }
 
-    private static (Card? Card, string Diag) ExtractCardFromMat(Mat inputMat, string tag)
+    private static CardObservation ExtractCardFromMat(Mat inputMat, string tag)
     {
-        if (inputMat.Width < 12 || inputMat.Height < 12) return (null, $"{tag}: 크기 부족");
+        if (inputMat.Width < 12 || inputMat.Height < 12) return new(null, 0, false, $"{tag}: 크기 부족");
 
         // 1. Precise Card Face Localization
         var cardFaceRect = FindCardFace(inputMat);
         using var mat = new Mat(inputMat, cardFaceRect);
+        bool hasFace = HasCardFaceEvidence(inputMat, cardFaceRect);
 
-        if (mat.Width < 12 || mat.Height < 12) return (null, $"{tag}: 카드 영역 부족");
+        if (mat.Width < 12 || mat.Height < 12) return new(null, 0, hasFace, $"{tag}: 카드 영역 부족");
 
         // 2. Universal Binarization (Foreground glyphs ALWAYS 255, Background 0)
         using var grayMat = new Mat();
@@ -202,7 +238,7 @@ public class CardRecognitionEngine
         using var binaryMat = CreateStandardForegroundBinary(grayMat);
         if (binaryMat == null || Cv2.CountNonZero(binaryMat) < 12)
         {
-            return (null, $"{tag}: 이진화 유효 픽셀 부족");
+            return new(null, 0, hasFace, $"{tag}: 이진화 유효 픽셀 부족");
         }
 
         // 3. Find Contours with Two-Level Hierarchy (CComp)
@@ -216,7 +252,7 @@ public class CardRecognitionEngine
 
         if (contours.Length == 0)
         {
-            return (null, $"{tag}: 윤곽선 감지 불가");
+            return new(null, 0, hasFace, $"{tag}: 윤곽선 감지 불가");
         }
 
         int zoneW = mat.Width;
@@ -245,7 +281,7 @@ public class CardRecognitionEngine
 
         if (baseCandidates.Count == 0)
         {
-            return (null, $"{tag}: 글자 후보 없음");
+            return new(null, 0, hasFace, $"{tag}: 글자 후보 없음");
         }
 
         // 5. Multi-Digit ("10") Pairing
@@ -316,15 +352,16 @@ public class CardRecognitionEngine
 
         if (maxConfidence < 0.48 || bestBox == null)
         {
-            return (null, $"{tag}: 신뢰도 미달 ({maxConfidence:P0})");
+            return new(null, 0, hasFace || maxConfidence >= 0.35, $"{tag}: 신뢰도 미달 ({maxConfidence:P0})");
         }
 
         // 7. Universal Robust Suit Classification
-        var (detectedSuit, suitDiag) = ClassifySuitUniversal(mat, binaryMat, bestBox.Value, contours);
-
-        Suit finalSuit = detectedSuit ?? Suit.Spades;
-        var card = new Card(bestRank, finalSuit);
-        return (card, $"{tag}: {card.DisplayText} ({maxConfidence:P0}, {bestDiag}, {suitDiag})");
+        var (detectedSuit, suitConfidence, suitDiag) = ClassifySuitUniversal(mat, binaryMat, bestBox.Value, contours);
+        if (!detectedSuit.HasValue || suitConfidence < 0.55)
+            return new(null, 0, true, $"{tag}: 무늬 미확정 ({suitDiag})");
+        var card = new Card(bestRank, detectedSuit.Value);
+        double confidence = Math.Min(Math.Clamp(maxConfidence, 0, 1), suitConfidence);
+        return new(card, confidence, true, $"{tag}: {card.DisplayText} ({confidence:P0}, {bestDiag}, {suitDiag})");
     }
 
     private static Rect FindCardFace(Mat mat)
@@ -372,38 +409,65 @@ public class CardRecognitionEngine
         return bestRect;
     }
 
+    private static bool HasCardFaceEvidence(Mat source, Rect face)
+    {
+        if (face.Width >= source.Width * 0.95 && face.Height >= source.Height * 0.95) return false;
+        int inset = Math.Max(2, Math.Min(face.Width, face.Height) / 8);
+        if (face.Width <= inset * 2 || face.Height <= inset * 2) return false;
+        using var inside = new Mat(source, new Rect(face.X + inset, face.Y + inset, face.Width - 2 * inset, face.Height - 2 * inset));
+        Scalar center = Cv2.Mean(inside);
+        Scalar border = Scalar.All(0);
+        foreach (var point in new[] { new Point(0, 0), new Point(source.Width - 2, 0), new Point(0, source.Height - 2), new Point(source.Width - 2, source.Height - 2) })
+        {
+            using var corner = new Mat(source, new Rect(point.X, point.Y, 2, 2));
+            Scalar mean = Cv2.Mean(corner);
+            border.Val0 += mean.Val0 / 4; border.Val1 += mean.Val1 / 4; border.Val2 += mean.Val2 / 4;
+        }
+        // 빈 슬롯의 테두리만 카드 얼굴로 취급하지 않습니다.
+        return Math.Pow(center.Val0 - border.Val0, 2) + Math.Pow(center.Val1 - border.Val1, 2) + Math.Pow(center.Val2 - border.Val2, 2) >= 900;
+    }
+
     private static Mat CreateStandardForegroundBinary(Mat grayMat)
     {
         int w = grayMat.Width;
         int h = grayMat.Height;
+        Cv2.MinMaxLoc(grayMat, out double minValue, out double maxValue);
+        if (maxValue - minValue < 18) return new Mat(h, w, MatType.CV_8UC1, Scalar.All(0));
+        using var contrast = new Mat();
+        Cv2.Normalize(grayMat, contrast, 0, 255, NormTypes.MinMax);
+        var binary = new Mat();
+        Cv2.Threshold(contrast, binary, 0, 255, ThresholdTypes.Otsu | ThresholdTypes.Binary);
 
-        long borderSum = 0;
+        int lightBorder = 0;
         int borderCount = 0;
 
         for (int y = 0; y < h; y += Math.Max(1, h / 8))
         {
-            borderSum += grayMat.At<byte>(y, 0);
-            borderSum += grayMat.At<byte>(y, w - 1);
+            if (binary.At<byte>(y, 0) != 0) lightBorder++;
+            if (binary.At<byte>(y, w - 1) != 0) lightBorder++;
             borderCount += 2;
         }
         for (int x = 0; x < w; x += Math.Max(1, w / 8))
         {
-            borderSum += grayMat.At<byte>(0, x);
-            borderSum += grayMat.At<byte>(h - 1, x);
+            if (binary.At<byte>(0, x) != 0) lightBorder++;
+            if (binary.At<byte>(h - 1, x) != 0) lightBorder++;
             borderCount += 2;
         }
 
-        double borderAvg = borderCount > 0 ? (double)borderSum / borderCount : 128.0;
-        bool isLightBackground = borderAvg >= 135.0;
+        bool lightBackground = lightBorder > borderCount / 2;
+        if (lightBackground) Cv2.BitwiseNot(binary, binary);
 
-        var binary = new Mat();
-        if (isLightBackground)
+        // 큰 조도 차이 때문에 전역 임계값이 배경까지 남기는 경우에만 지역 임계값을 비교합니다.
+        double inkRatio = (double)Cv2.CountNonZero(binary) / (w * h);
+        if (inkRatio > 0.45 && Math.Min(w, h) >= 15)
         {
-            Cv2.Threshold(grayMat, binary, 0, 255, ThresholdTypes.Otsu | ThresholdTypes.BinaryInv);
-        }
-        else
-        {
-            Cv2.Threshold(grayMat, binary, 0, 255, ThresholdTypes.Otsu | ThresholdTypes.Binary);
+            using var adaptive = new Mat();
+            int block = Math.Min(31, Math.Min(w, h) | 1);
+            if (block > Math.Min(w, h)) block -= 2;
+            Cv2.AdaptiveThreshold(contrast, adaptive, 255, AdaptiveThresholdTypes.GaussianC,
+                lightBackground ? ThresholdTypes.BinaryInv : ThresholdTypes.Binary, block, lightBackground ? 7 : -7);
+            double adaptiveRatio = (double)Cv2.CountNonZero(adaptive) / (w * h);
+            if (adaptiveRatio is >= 0.01 and <= 0.40) adaptive.CopyTo(binary);
         }
 
         // Non-destructive noise removal: remove isolated 1~2px speckles without eroding character strokes or small holes
@@ -452,36 +516,12 @@ public class CardRecognitionEngine
 
     private static EvaluationResult EvaluateRankHybrid(Mat norm32, Rect origBox, bool isMerged10, Mat binaryMat)
     {
-        // ============================================================
-        // 1단계: ONNX 딥러닝 추론 (우선)
-        // ============================================================
+        Rank? mlRank = null;
+        double mlConfidence = 0;
+        string mlDiagnostic = "ML 미사용";
         if (OnnxService.IsInitialized && OnnxService.HasRankModel)
         {
-            var (onnxRank, onnxConf, onnxDiag) = OnnxService.PredictRank(norm32);
-
-            // isMerged10 플래그를 존중: "10"을 명시적으로 병합 감지된 경우 Ten으로 강제
-            if (isMerged10 && onnxRank != Rank.Ten)
-            {
-                onnxRank = Rank.Ten;
-                onnxConf = Math.Max(onnxConf, 0.75);
-                onnxDiag += "[10-override]";
-            }
-
-            // ONNX 신뢰도가 충분히 높으면 즉시 반환
-            if (onnxRank.HasValue && onnxConf >= 0.60)
-            {
-                return new EvaluationResult(onnxRank.Value, onnxConf, $"ONNX:{onnxDiag}");
-            }
-
-            // 중간 신뢰도: 위상학적 불변량으로 교차 검증
-            if (onnxRank.HasValue && onnxConf >= 0.40)
-            {
-                var topo2 = ExtractTopology(norm32, origBox, isMerged10);
-                bool topologyOk = ValidateRankWithTopology(onnxRank.Value, topo2, isMerged10);
-                if (topologyOk)
-                    return new EvaluationResult(onnxRank.Value, onnxConf, $"ONNX+위상:{onnxDiag}");
-                // 위상 불일치 → 폴백으로 진행
-            }
+            (mlRank, mlConfidence, mlDiagnostic) = OnnxService.PredictRank(norm32);
         }
 
         // ============================================================
@@ -502,6 +542,9 @@ public class CardRecognitionEngine
             }
             tmplScores[rank] = Math.Clamp(bestRankScore, 0.0, 1.0);
         }
+        var visualScores = new Dictionary<Rank, double>(tmplScores);
+        if (mlRank.HasValue && mlConfidence >= 0.50 && ValidateRankWithTopology(mlRank.Value, topo, isMerged10))
+            tmplScores[mlRank.Value] += 0.12 * mlConfidence;
 
         // 위상학적 불변량 패널티/보너스 적용
         if (topo.HoleCount < 2) tmplScores[Rank.Eight] -= 0.30;
@@ -545,8 +588,10 @@ public class CardRecognitionEngine
             if (score > maxConf) { maxConf = score; bestRank = r; }
         }
 
-        string diag = $"폴백:{bestRank}({maxConf:P0}, H:{topo.HoleCount})";
-        return new EvaluationResult(bestRank, Math.Clamp(maxConf, 0.0, 1.0), diag);
+        // 위상 점수는 순위만 보정하고, 보고 신뢰도는 실제 글리프 유사도로 제한합니다.
+        double confidence = Math.Clamp(visualScores[bestRank] + (mlRank == bestRank ? 0.05 * mlConfidence : 0), 0, 1);
+        string diag = $"앙상블:{bestRank}({confidence:P0}, H:{topo.HoleCount}, {mlDiagnostic})";
+        return new EvaluationResult(bestRank, confidence, diag);
     }
 
     /// <summary>
@@ -779,7 +824,7 @@ public class CardRecognitionEngine
         );
     }
 
-    private static (Suit? Suit, string Diag) ClassifySuitUniversal(Mat cardMat, Mat binaryMat, Rect rankBox, Point[][] contours)
+    private static (Suit? Suit, double Confidence, string Diag) ClassifySuitUniversal(Mat cardMat, Mat binaryMat, Rect rankBox, Point[][] contours)
     {
         using var hsvMat = new Mat();
         Cv2.CvtColor(cardMat, hsvMat, ColorConversionCodes.BGR2HSV);
@@ -790,9 +835,11 @@ public class CardRecognitionEngine
         using var centerHsv = new Mat(hsvMat, new Rect(insetX, insetY, Math.Max(2, cardMat.Width - 2 * insetX), Math.Max(2, cardMat.Height - 2 * insetY)));
 
         var (bgSuit, bgDiag) = DetectSuitFromHSVRegion(centerHsv, null, minThreshold: 18, minVal: 60, minSat: 40);
-        if (bgSuit.HasValue && bgSuit != Suit.Spades)
+        // 배경 덱의 색은 내부 영역의 과반을 차지해야 합니다. 작은 색 번짐을 덱 색으로 확정하지 않습니다.
+        if (bgSuit.HasValue && HasDominantSuitColor(centerHsv, bgSuit.Value) &&
+            (bgSuit != Suit.Spades || HasLightNeutralForeground(hsvMat, binaryMat)))
         {
-            return (bgSuit.Value, $"배경색({bgSuit.Value}): {bgDiag}");
+            return (bgSuit.Value, 0.95, $"배경색({bgSuit.Value}): {bgDiag}");
         }
 
         // B. Search for the Suit Symbol below the Rank box
@@ -809,9 +856,10 @@ public class CardRecognitionEngine
             validContours.Add(r);
         }
 
-        foreach (var r in validContours)
+        foreach (var r in validContours.OrderBy(r => Math.Abs(r.X - rankBox.X)).ThenBy(r => r.Y))
         {
-            if (r.Top >= minSuitY - 2 && r.Top <= minSuitY + rankBox.Height * 2.5 &&
+            if (r.Top >= minSuitY - 1 && r.Top <= minSuitY + rankBox.Height * 2.5 &&
+                Math.Abs(r.X - rankBox.X) <= Math.Max(rankBox.Width, cardMat.Width * 0.30) &&
                 r.Width <= cardMat.Width * 0.70 && r.Height <= cardMat.Height * 0.70)
             {
                 suitSymbolBox = r;
@@ -822,7 +870,7 @@ public class CardRecognitionEngine
         if (!suitSymbolBox.HasValue && validContours.Count > 0)
         {
             var candidate = validContours
-                .Where(r => r.Top >= rankBox.Top)
+                .Where(r => r.Top >= rankBox.Bottom && Math.Abs(r.X - rankBox.X) <= cardMat.Width * 0.30)
                 .OrderByDescending(r => r.Width * r.Height)
                 .FirstOrDefault();
             if (candidate.Width * candidate.Height >= 16)
@@ -848,54 +896,78 @@ public class CardRecognitionEngine
             // Test color of the suit symbol - ONLY on foreground pixels!
             var (symColorSuit, symDiag) = DetectSuitFromHSVRegion(symCropHsv, symCropBin, minThreshold: 8, minVal: 40, minSat: 35);
 
-            // Custom deck (e.g. Gold 10♣, Cyan A♦): shape has high confidence
+            // 청색/초록색 심볼은 4색 덱의 명시적인 표식입니다. 빨강/검정은 모양으로 구분합니다.
+            if (symColorSuit == Suit.Diamonds) return (Suit.Diamonds, 0.85, $"파란색 다이아(♦): {symDiag}");
+            if (symColorSuit == Suit.Clubs) return (Suit.Clubs, 0.85, $"초록색 클로버(♣): {symDiag}");
+
+            // 모양은 2색/4색 덱과 사용자 지정 글자색 모두에서 사용합니다.
             if (shapeRes.BestSuit.HasValue && shapeRes.Confidence >= 0.70)
             {
-                if (shapeRes.BestSuit == Suit.Clubs)
-                {
-                    return (Suit.Clubs, $"심볼형상: {shapeRes.Details}");
-                }
-                if (shapeRes.BestSuit == Suit.Diamonds)
-                {
-                    return (Suit.Diamonds, $"심볼형상: {shapeRes.Details}");
-                }
+                return (shapeRes.BestSuit.Value, shapeRes.Confidence, $"심볼형상: {shapeRes.Details}");
             }
 
             // 4-color deck (Blue Diamonds, Red Hearts, Green Clubs, Slate/Black Spades)
-            if (symColorSuit == Suit.Diamonds) return (Suit.Diamonds, $"파란색 다이아(♦): {symDiag}");
-            if (symColorSuit == Suit.Clubs) return (Suit.Clubs, $"초록색 클로버(♣): {symDiag}");
             if (symColorSuit == Suit.Hearts)
             {
                 // Distinguish Red Heart vs Red Diamond in 2-color deck
                 if (shapeRes.BestSuit == Suit.Diamonds && shapeRes.Confidence > 0.60)
                 {
-                    return (Suit.Diamonds, $"빨간색 다이아(♦): {shapeRes.Details}");
+                    return (Suit.Diamonds, shapeRes.Confidence, $"빨간색 다이아(♦): {shapeRes.Details}");
                 }
-                return (Suit.Hearts, $"빨간색 하트(♥): {symDiag}");
+                if (shapeRes.BestSuit == Suit.Hearts && shapeRes.Confidence >= 0.55)
+                    return (Suit.Hearts, shapeRes.Confidence, $"빨간색 하트(♥): {symDiag}");
             }
             if (symColorSuit == Suit.Spades)
             {
                 if (shapeRes.BestSuit == Suit.Clubs && shapeRes.Confidence > 0.60)
                 {
-                    return (Suit.Clubs, $"검은색 클로버(♣): {shapeRes.Details}");
+                    return (Suit.Clubs, shapeRes.Confidence, $"검은색 클로버(♣): {shapeRes.Details}");
                 }
-                return (Suit.Spades, $"검은색 스페이드(♠): {symDiag}");
+                if (shapeRes.BestSuit == Suit.Spades && shapeRes.Confidence >= 0.55)
+                    return (Suit.Spades, shapeRes.Confidence, $"검은색 스페이드(♠): {symDiag}");
             }
 
-            if (shapeRes.BestSuit.HasValue)
+            if (shapeRes.BestSuit.HasValue && shapeRes.Confidence >= 0.60)
             {
-                return (shapeRes.BestSuit.Value, $"심볼형상: {shapeRes.Details}");
+                return (shapeRes.BestSuit.Value, shapeRes.Confidence, $"심볼형상: {shapeRes.Details}");
             }
         }
 
-        // C. Check overall foreground pixels across the card
-        var (fgSuit, fgDiag) = DetectSuitFromHSVRegion(hsvMat, binaryMat, minThreshold: 12, minVal: 40, minSat: 35);
-        if (fgSuit.HasValue)
-        {
-            return (fgSuit.Value, $"전경색({fgSuit.Value}): {fgDiag}");
-        }
+        return (null, 0, "무늬 심볼/배경색 근거 부족");
+    }
 
-        return (Suit.Spades, "기본값(♠)");
+    private static bool HasDominantSuitColor(Mat hsv, Suit suit)
+    {
+        int matches = 0;
+        for (int y = 0; y < hsv.Height; y++)
+            for (int x = 0; x < hsv.Width; x++)
+            {
+                var p = hsv.At<Vec3b>(y, x);
+                bool matching = suit switch
+                {
+                    Suit.Spades => p.Item1 <= 60 && p.Item2 is >= 25 and <= 160,
+                    Suit.Diamonds => p.Item0 is >= 90 and <= 135 && p.Item1 >= 65 && p.Item2 >= 60,
+                    Suit.Hearts => (p.Item0 <= 10 || p.Item0 >= 168) && p.Item1 >= 65 && p.Item2 >= 60,
+                    Suit.Clubs => p.Item0 is >= 35 and <= 88 && p.Item1 >= 65 && p.Item2 >= 60,
+                    _ => false
+                };
+                if (matching) matches++;
+            }
+        return matches > hsv.Width * hsv.Height * 0.55;
+    }
+
+    private static bool HasLightNeutralForeground(Mat hsv, Mat mask)
+    {
+        int count = 0, neutral = 0;
+        for (int y = 0; y < hsv.Height; y++)
+            for (int x = 0; x < hsv.Width; x++)
+            {
+                if (mask.At<byte>(y, x) == 0) continue;
+                count++;
+                var p = hsv.At<Vec3b>(y, x);
+                if (p.Item1 <= 60 && p.Item2 >= 170) neutral++;
+            }
+        return count >= 12 && neutral > count * 0.60;
     }
 
     private record SuitShapeResult(Suit? BestSuit, double Confidence, string Details);
@@ -924,14 +996,11 @@ public class CardRecognitionEngine
             resized.CopyTo(roi);
         }
 
-        // ONNX 슈트 추론 우선
+        Suit? mlSuit = null;
+        double mlConfidence = 0;
         if (OnnxService.IsInitialized && OnnxService.HasSuitModel)
         {
-            var (onnxSuit, onnxConf, onnxDiag) = OnnxService.PredictSuit(norm32);
-            if (onnxSuit.HasValue && onnxConf >= 0.60)
-            {
-                return new SuitShapeResult(onnxSuit.Value, onnxConf, $"ONNX:{onnxDiag}");
-            }
+            (mlSuit, mlConfidence, _) = OnnxService.PredictSuit(norm32);
         }
 
         var tmplScores = new Dictionary<Suit, double>();
@@ -947,6 +1016,11 @@ public class CardRecognitionEngine
             }
             tmplScores[suit] = Math.Clamp(maxVal, 0.0, 1.0);
         }
+        var visualScores = new Dictionary<Suit, double>(tmplScores);
+        // 서로 비슷한 검정 심볼에서 중간 신뢰도의 모델 추정이 거의 일치하는 템플릿을 뒤집지 않게 합니다.
+        double bestVisualScore = visualScores.Values.Max();
+        if (mlSuit.HasValue && mlConfidence >= 0.85 && visualScores[mlSuit.Value] >= bestVisualScore - 0.04)
+            tmplScores[mlSuit.Value] += 0.06 * mlConfidence;
 
         // 2. Invariant Geometric Shape Analysis
         int totalPx = Cv2.CountNonZero(norm32);
@@ -1013,10 +1087,10 @@ public class CardRecognitionEngine
         bool hasTopCleft = topSidesPx >= 4 && topSidesPx > topCenterPx * 1.15;
         if (hasTopCleft && botCenterPx > 0 && botSidesPx < botCenterPx * 0.6)
         {
-            tmplScores[Suit.Hearts] += 0.35;
-            tmplScores[Suit.Diamonds] -= 0.30;
-            tmplScores[Suit.Spades] -= 0.30;
-            tmplScores[Suit.Clubs] -= 0.30;
+            tmplScores[Suit.Hearts] += 0.03;
+            tmplScores[Suit.Diamonds] -= 0.03;
+            tmplScores[Suit.Spades] -= 0.03;
+            tmplScores[Suit.Clubs] -= 0.03;
         }
 
         // B. Diamond: Pointed apex at top, pointed apex at bottom, NO stem, high solidity (straight rhombus).
@@ -1025,10 +1099,10 @@ public class CardRecognitionEngine
                                midSidesPx >= 4;
         if (hasRhombusApexes && maxSolidity >= 0.78)
         {
-            tmplScores[Suit.Diamonds] += 0.35;
-            tmplScores[Suit.Hearts] -= 0.30;
-            tmplScores[Suit.Clubs] -= 0.35;
-            tmplScores[Suit.Spades] -= 0.30;
+            tmplScores[Suit.Diamonds] += 0.03;
+            tmplScores[Suit.Hearts] -= 0.03;
+            tmplScores[Suit.Clubs] -= 0.03;
+            tmplScores[Suit.Spades] -= 0.03;
         }
 
         // C. Club: Has stem at bottom, side lobes at mid height, and top lobe. Deep indentations (solidity <= 0.78).
@@ -1036,17 +1110,17 @@ public class CardRecognitionEngine
         bool hasSideLobes = midSidesPx >= 6;
         if (hasStem && hasSideLobes && maxSolidity < 0.80)
         {
-            tmplScores[Suit.Clubs] += 0.30;
-            tmplScores[Suit.Diamonds] -= 0.35;
+            tmplScores[Suit.Clubs] += 0.03;
+            tmplScores[Suit.Diamonds] -= 0.03;
         }
 
         // D. Spade: Has pointed top apex AND bottom stem.
         bool hasTopApex = topCenterPx >= 3 && topSidesPx <= topCenterPx * 0.70;
         if (hasTopApex && hasStem && maxSolidity < 0.85)
         {
-            tmplScores[Suit.Spades] += 0.25;
-            tmplScores[Suit.Diamonds] -= 0.30;
-            tmplScores[Suit.Hearts] -= 0.30;
+            tmplScores[Suit.Spades] += 0.02;
+            tmplScores[Suit.Diamonds] -= 0.03;
+            tmplScores[Suit.Hearts] -= 0.03;
         }
 
         Suit bestSuit = Suit.Spades;
@@ -1060,8 +1134,9 @@ public class CardRecognitionEngine
             }
         }
 
-        string diag = $"{bestSuit}({maxConf:P0}, Cleft:{hasTopCleft}, Rhombus:{hasRhombusApexes}, Stem:{hasStem}, Sol:{maxSolidity:F2})";
-        return new SuitShapeResult(bestSuit, Math.Clamp(maxConf, 0.0, 1.0), diag);
+        string diag = $"{bestSuit}(ML:{mlSuit}/{mlConfidence:P0}, T:{string.Join("/", visualScores.Select(p => $"{p.Key}:{p.Value:F2}"))}, Cleft:{hasTopCleft}, Rhombus:{hasRhombusApexes}, Stem:{hasStem}, Sol:{maxSolidity:F2})";
+        double confidence = Math.Clamp(visualScores[bestSuit] + (mlSuit == bestSuit ? 0.05 * mlConfidence : 0), 0, 1);
+        return new SuitShapeResult(confidence >= 0.55 ? bestSuit : null, confidence, diag);
     }
 
     private static (Suit? Suit, string Diag) DetectSuitFromHSVRegion(Mat hsvRegion, Mat? mask, int minThreshold, int minVal, int minSat)
@@ -1126,7 +1201,7 @@ public class CardRecognitionEngine
     {
         var dict = new Dictionary<Rank, List<Mat>>();
         string[] fontNames = { "Arial", "Segoe UI", "Tahoma", "Trebuchet MS", "Impact", "Arial Black", "Consolas", "Verdana", "Georgia" };
-        int[] fontSizes = { 18, 22 };
+        int[] fontSizes = { 14, 16, 18, 22 };
         var ranks = Enum.GetValues<Rank>();
 
         foreach (var r in ranks)
@@ -1237,10 +1312,11 @@ public class CardRecognitionEngine
             foreach (var fontName in fontNames)
             {
                 foreach (var style in new[] { System.Drawing.FontStyle.Bold, System.Drawing.FontStyle.Regular })
+                foreach (int fontSize in new[] { 12, 14, 16, 18, 22 })
                 {
                     try
                     {
-                        using var font = new System.Drawing.Font(fontName, 22, style);
+                        using var font = new System.Drawing.Font(fontName, fontSize, style);
                         using var bmp = new System.Drawing.Bitmap(64, 64, PixelFormat.Format32bppArgb);
                         using (var g = System.Drawing.Graphics.FromImage(bmp))
                         {

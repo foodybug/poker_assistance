@@ -16,6 +16,8 @@ public sealed class OnnxInferenceService : IDisposable
 {
     private static OnnxInferenceService? _instance;
     private static readonly object _lock = new();
+    private readonly object _rankLock = new();
+    private readonly object _suitLock = new();
 
     private PredictionEngine<OnnxModelBuilder.CardSample, OnnxModelBuilder.CardPrediction>? _rankEngine;
     private PredictionEngine<OnnxModelBuilder.CardSample, OnnxModelBuilder.CardPrediction>? _suitEngine;
@@ -23,7 +25,7 @@ public sealed class OnnxInferenceService : IDisposable
     private string[] _rankLabels = Array.Empty<string>();
     private string[] _suitLabels = Array.Empty<string>();
 
-    private bool _initialized = false;
+    private volatile bool _initialized = false;
     private bool _disposed = false;
 
     private OnnxInferenceService() { }
@@ -47,6 +49,7 @@ public sealed class OnnxInferenceService : IDisposable
 
         lock (_lock)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (_initialized) return;
 
             Log("ML.NET 카드 추론 서비스 초기화 시작...");
@@ -102,18 +105,16 @@ public sealed class OnnxInferenceService : IDisposable
                 Label = ""
             };
 
-            var prediction = _rankEngine.Predict(sample);
-            var label = prediction.PredictedLabel?.Trim();
-            var rank = OnnxModelBuilder.LabelToRank(label ?? "");
-
-            double conf = 0.0;
-            if (prediction.Score?.Length > 0)
+            // PredictionEngine은 입력/출력 버퍼를 재사용하므로 예측과 점수 읽기를 함께 보호합니다.
+            lock (_rankLock)
             {
-                var softmax = Softmax(prediction.Score);
-                conf = softmax.Max();
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                var prediction = _rankEngine.Predict(sample);
+                var label = prediction.PredictedLabel?.Trim();
+                var rank = OnnxModelBuilder.LabelToRank(label ?? "");
+                double conf = ProbabilityConfidence(prediction.Score);
+                return (rank, conf, $"ML({label},{conf:P0})");
             }
-
-            return (rank, conf, $"ML({label},{conf:P0})");
         }
         catch (Exception ex)
         {
@@ -137,18 +138,15 @@ public sealed class OnnxInferenceService : IDisposable
                 Label = ""
             };
 
-            var prediction = _suitEngine.Predict(sample);
-            var label = prediction.PredictedLabel?.Trim();
-            var suit = OnnxModelBuilder.LabelToSuit(label ?? "");
-
-            double conf = 0.0;
-            if (prediction.Score?.Length > 0)
+            lock (_suitLock)
             {
-                var softmax = Softmax(prediction.Score);
-                conf = softmax.Max();
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                var prediction = _suitEngine.Predict(sample);
+                var label = prediction.PredictedLabel?.Trim();
+                var suit = OnnxModelBuilder.LabelToSuit(label ?? "");
+                double conf = ProbabilityConfidence(prediction.Score);
+                return (suit, conf, $"ML({label},{conf:P0})");
             }
-
-            return (suit, conf, $"ML({label},{conf:P0})");
         }
         catch (Exception ex)
         {
@@ -161,6 +159,8 @@ public sealed class OnnxInferenceService : IDisposable
     /// </summary>
     public static float[] MatToFeatures(Mat norm32)
     {
+        if (norm32.Empty() || norm32.Width != 32 || norm32.Height != 32 || norm32.Type() != MatType.CV_8UC1)
+            throw new ArgumentException("32x32 단일 채널 이진 이미지가 필요합니다.", nameof(norm32));
         var features = new float[1024];
         for (int y = 0; y < 32; y++)
             for (int x = 0; x < 32; x++)
@@ -168,12 +168,11 @@ public sealed class OnnxInferenceService : IDisposable
         return features;
     }
 
-    private static float[] Softmax(float[] logits)
+    internal static double ProbabilityConfidence(float[]? scores)
     {
-        float max = logits.Max();
-        float[] exp = logits.Select(x => (float)Math.Exp(x - max)).ToArray();
-        float sum = exp.Sum();
-        return exp.Select(e => e / sum).ToArray();
+        // SdcaMaximumEntropy의 Score는 이미 합계 1인 클래스 확률입니다.
+        if (scores == null || scores.Length == 0 || scores.Any(x => !float.IsFinite(x) || x < 0)) return 0;
+        return Math.Clamp(scores.Max(), 0, 1);
     }
 
     public bool IsInitialized => _initialized;
@@ -189,11 +188,15 @@ public sealed class OnnxInferenceService : IDisposable
 
     public void Dispose()
     {
-        if (!_disposed)
+        lock (_lock)
+        lock (_rankLock)
+        lock (_suitLock)
         {
+            if (_disposed) return;
             _rankEngine?.Dispose();
             _suitEngine?.Dispose();
             _disposed = true;
+            _initialized = false;
         }
     }
 }

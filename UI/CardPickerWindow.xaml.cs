@@ -13,12 +13,14 @@ public partial class CardPickerWindow : Window
     private readonly HashSet<Card> _selectedCards = new();
     private readonly int _maxSelect;
     private readonly Action<List<Card>> _onSelected;
+    private readonly HashSet<Card> _excluded;
 
-    public CardPickerWindow(IEnumerable<Card> initialCards, int maxSelect, Action<List<Card>> onSelected)
+    public CardPickerWindow(IEnumerable<Card> initialCards, int maxSelect, Action<List<Card>> onSelected, IEnumerable<Card>? excluded = null)
     {
         InitializeComponent();
         _maxSelect = maxSelect;
         _onSelected = onSelected;
+        _excluded = excluded?.ToHashSet() ?? new();
 
         foreach (var c in initialCards)
         {
@@ -60,6 +62,8 @@ public partial class CardPickerWindow : Window
                     BorderBrush = isSelected ? Brushes.Yellow : new SolidColorBrush(Color.FromArgb(80, 255, 255, 255)),
                     BorderThickness = new Thickness(isSelected ? 3 : 1),
                     Tag = card,
+                    IsEnabled = !_excluded.Contains(card),
+                    ToolTip = _excluded.Contains(card) ? "다른 카드 영역에서 이미 사용 중입니다." : card.DisplayText,
                     Cursor = System.Windows.Input.Cursors.Hand
                 };
 
@@ -98,6 +102,12 @@ public partial class CardPickerWindow : Window
 
     private void Confirm_Click(object sender, RoutedEventArgs e)
     {
+        if ((_maxSelect == 2 && _selectedCards.Count != 2) ||
+            (_maxSelect == 5 && _selectedCards.Count is not (0 or 3 or 4 or 5)) || _selectedCards.Overlaps(_excluded))
+        {
+            MessageBox.Show("내 카드는 2장, 보드는 0·3·4·5장을 중복 없이 선택하세요.", "카드 확인", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
         _onSelected?.Invoke(_selectedCards.ToList());
         Close();
     }

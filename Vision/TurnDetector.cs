@@ -11,14 +11,17 @@ public class TurnDetector : IDisposable
 {
     private readonly GameProfile _profile;
     private CancellationTokenSource? _cts;
-    private bool _isMyTurn = false;
-    private DateTime _lastTurnTriggerTime = DateTime.MinValue;
+    private volatile bool _isMyTurn = false;
     private IntPtr _targetHwnd = IntPtr.Zero;
 
-    // Frame difference buffer for motion/change detection
-    private byte[]? _previousSample;
-    private int _prevWidth = 0;
-    private int _prevHeight = 0;
+    private volatile bool _explicitTarget;
+    private int _targetVersion;
+    private readonly object _activityLock = new();
+    private readonly MotionTracker _gaugeMotion = new();
+    private readonly MotionTracker _buttonMotion = new();
+    private DateTime _lastMotion = DateTime.MinValue;
+    private int _positiveSamples, _negativeSamples;
+    private bool _activityActive;
 
     public event Action<Bitmap>? TurnStarted;
     public event Action? TurnEnded;
@@ -29,6 +32,7 @@ public class TurnDetector : IDisposable
     public bool IsMonitoring => _cts != null && !_cts.IsCancellationRequested;
     public bool IsMyTurn => _isMyTurn;
     public IntPtr TargetHwnd => _targetHwnd;
+    public bool HasExplicitTarget => _explicitTarget;
 
     public TurnDetector(GameProfile profile)
     {
@@ -38,17 +42,21 @@ public class TurnDetector : IDisposable
     public void SetTargetWindow(IntPtr hWnd)
     {
         _targetHwnd = hWnd;
-        _previousSample = null;
+        _explicitTarget = true;
+        Interlocked.Increment(ref _targetVersion);
+        _isMyTurn = false;
+        ResetActivity();
     }
 
     public void StartMonitoring()
     {
         if (IsMonitoring) return;
 
-        _cts = new CancellationTokenSource();
-        var token = _cts.Token;
+        var cancellation = new CancellationTokenSource();
+        _cts = cancellation;
+        var token = cancellation.Token;
 
-        Task.Run(async () =>
+        _ = Task.Run(async () =>
         {
             StatusMessageUpdated?.Invoke("자동 턴 모니터링 활성화됨 (게이지/타이머 감시 중)");
 
@@ -57,7 +65,7 @@ public class TurnDetector : IDisposable
                 try
                 {
                     await Task.Delay(140, token);
-                    CheckTurnState();
+                    CheckTurnState(token);
                 }
                 catch (OperationCanceledException)
                 {
@@ -68,15 +76,18 @@ public class TurnDetector : IDisposable
                     StatusMessageUpdated?.Invoke($"모니터링 알림: {ex.Message}");
                 }
             }
-        }, token);
+        }, token).ContinueWith(_ => cancellation.Dispose(), CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
     public void StopMonitoring()
     {
-        _cts?.Cancel();
+        var cancellation = _cts;
+        try { cancellation?.Cancel(); }
+        catch (ObjectDisposedException) { }
         _cts = null;
         _isMyTurn = false;
-        _previousSample = null;
+        ResetActivity();
         StatusMessageUpdated?.Invoke("모니터링 중지됨");
     }
 
@@ -86,18 +97,20 @@ public class TurnDetector : IDisposable
         if (frame != null)
         {
             _isMyTurn = true;
-            _lastTurnTriggerTime = DateTime.Now;
-            TurnStarted?.Invoke(frame);
+            if (TurnStarted is { } started) started(frame);
+            else frame.Dispose();
         }
     }
 
     public Bitmap? CaptureCurrentTarget()
     {
-        if (_targetHwnd != IntPtr.Zero)
+        if (_explicitTarget)
         {
-            var bmp = ScreenCaptureService.CaptureWindow(_targetHwnd);
-            if (bmp != null) return bmp;
+            if (_targetHwnd != IntPtr.Zero) return ScreenCaptureService.CaptureWindow(_targetHwnd);
+            return CaptureDesktop();
         }
+
+        if (_targetHwnd != IntPtr.Zero) return ScreenCaptureService.CaptureWindow(_targetHwnd);
 
         // Auto find if not set
         if (!string.IsNullOrEmpty(_profile.TargetWindowKeyword))
@@ -106,24 +119,36 @@ public class TurnDetector : IDisposable
             if (windows.Count > 0)
             {
                 _targetHwnd = windows[0].Hwnd;
-                var bmp = ScreenCaptureService.CaptureWindow(_targetHwnd);
-                if (bmp != null) return bmp;
+                return ScreenCaptureService.CaptureWindow(_targetHwnd);
             }
+            return null;
         }
 
         // Fallback to active desktop screen
-        int screenW = (int)System.Windows.SystemParameters.PrimaryScreenWidth;
-        int screenH = (int)System.Windows.SystemParameters.PrimaryScreenHeight;
-        if (screenW <= 0) screenW = 1920;
-        if (screenH <= 0) screenH = 1080;
-        var bounds = new Rectangle(0, 0, screenW, screenH);
-        return ScreenCaptureService.CaptureDesktopRegion(bounds);
+        return CaptureDesktop();
     }
 
-    private void CheckTurnState()
+    private static Bitmap? CaptureDesktop()
     {
+        int width = ScreenCaptureService.GetSystemMetrics(0), height = ScreenCaptureService.GetSystemMetrics(1);
+        return width > 0 && height > 0 ? ScreenCaptureService.CaptureDesktopRegion(new Rectangle(0, 0, width, height)) : null;
+    }
+
+    private void CheckTurnState(CancellationToken token)
+    {
+        int targetVersion = Volatile.Read(ref _targetVersion);
+        if (token.IsCancellationRequested) return;
         using var fullBmp = CaptureCurrentTarget();
-        if (fullBmp == null || fullBmp.Width < 100 || fullBmp.Height < 100) return;
+        if (fullBmp == null || fullBmp.Width < 100 || fullBmp.Height < 100)
+        {
+            ResetActivity();
+            if (_isMyTurn && !token.IsCancellationRequested)
+            {
+                _isMyTurn = false;
+                TurnEnded?.Invoke();
+            }
+            return;
+        }
 
         // Check Timer Gauge Region
         using var gaugeBmp = ScreenCaptureService.CropRegion(
@@ -143,17 +168,10 @@ public class TurnDetector : IDisposable
             _profile.ActionButtonsRegion.Height
         );
 
-        // 1. Color saturation & brightness score
-        double gaugeColorScore = EvaluateColorActivity(gaugeBmp);
-        double buttonColorScore = EvaluateColorActivity(buttonsBmp);
-
-        // 2. Motion / Frame Difference score
-        double motionScore = EvaluateMotionDifference(gaugeBmp);
-
-        // Combined max activity score
-        double combinedScore = Math.Max(motionScore, Math.Max(gaugeColorScore, buttonColorScore));
-
-        bool turnActive = combinedScore >= Threshold;
+        if (token.IsCancellationRequested || targetVersion != Volatile.Read(ref _targetVersion)) return;
+        var activity = ObserveActivity(gaugeBmp, buttonsBmp, DateTime.UtcNow);
+        double combinedScore = activity.Score;
+        bool turnActive = activity.IsActive;
 
         // Clone small preview for UI display
         Bitmap? previewClone = null;
@@ -163,19 +181,21 @@ public class TurnDetector : IDisposable
         }
         catch { }
 
-        TurnSampleUpdated?.Invoke(previewClone, combinedScore, Threshold, turnActive);
+        if (TurnSampleUpdated is { } sampleUpdated) sampleUpdated(previewClone, combinedScore, Threshold, turnActive);
+        else previewClone?.Dispose();
+        if (token.IsCancellationRequested || targetVersion != Volatile.Read(ref _targetVersion)) return;
 
         if (turnActive)
         {
-            // Debounce: Trigger when entering turn state or long turn
-            if (!_isMyTurn || (DateTime.Now - _lastTurnTriggerTime).TotalSeconds > 7)
+            // 두 샘플의 변화가 확인된 진입 시에만 알립니다. 정적인 색으로 반복 트리거하지 않습니다.
+            if (!_isMyTurn)
             {
                 _isMyTurn = true;
-                _lastTurnTriggerTime = DateTime.Now;
 
                 var captureClone = (Bitmap)fullBmp.Clone();
                 StatusMessageUpdated?.Invoke($"내 턴 감지됨! (활동도: {combinedScore:P1}) - 즉시 분석 실행");
-                TurnStarted?.Invoke(captureClone);
+                if (TurnStarted is { } started) started(captureClone);
+                else captureClone.Dispose();
             }
         }
         else
@@ -189,65 +209,64 @@ public class TurnDetector : IDisposable
         }
     }
 
-    private unsafe double EvaluateMotionDifference(Bitmap bmp)
+    internal (double Score, bool IsActive) ObserveActivity(Bitmap gauge, Bitmap buttons, DateTime now)
     {
-        if (bmp.Width == 0 || bmp.Height == 0) return 0;
-
-        BitmapData data = bmp.LockBits(
-            new Rectangle(0, 0, bmp.Width, bmp.Height),
-            ImageLockMode.ReadOnly,
-            PixelFormat.Format32bppArgb
-        );
-
-        int changedPixels = 0;
-        int sampledTotal = 0;
-
-        try
+        lock (_activityLock)
         {
-            int w = bmp.Width;
-            int h = bmp.Height;
-            byte* scan0 = (byte*)data.Scan0;
-            int stride = data.Stride;
+            double motion = Math.Max(_gaugeMotion.Measure(gauge), _buttonMotion.Measure(buttons));
+            double color = Math.Max(EvaluateColorActivity(gauge), EvaluateColorActivity(buttons));
+            double threshold = Math.Clamp(Threshold, 0.001, 1);
+            if (motion >= threshold && color >= threshold) _lastMotion = now;
+            bool evidence = color >= threshold && now - _lastMotion <= TimeSpan.FromSeconds(1.5);
+            if (evidence) { _positiveSamples++; _negativeSamples = 0; }
+            else { _negativeSamples++; _positiveSamples = 0; }
+            if (_positiveSamples >= 2) _activityActive = true;
+            if (_negativeSamples >= 3) _activityActive = false;
+            return (evidence ? Math.Min(color, Math.Max(motion, threshold)) : 0, _activityActive);
+        }
+    }
 
-            int sampleSize = (w / 2) * (h / 2);
-            byte[] currentSample = new byte[sampleSize];
-            int idx = 0;
+    private void ResetActivity()
+    {
+        lock (_activityLock)
+        {
+            _gaugeMotion.Reset(); _buttonMotion.Reset();
+            _lastMotion = DateTime.MinValue;
+            _positiveSamples = _negativeSamples = 0;
+            _activityActive = false;
+        }
+    }
 
-            for (int y = 0; y < h; y += 2)
+    private sealed class MotionTracker
+    {
+        private byte[]? _previous;
+        private int _width, _height;
+        public void Reset() { _previous = null; _width = _height = 0; }
+
+        public unsafe double Measure(Bitmap bitmap)
+        {
+            int width = bitmap.Width, height = bitmap.Height;
+            var current = new byte[((width + 1) / 2) * ((height + 1) / 2)];
+            bool comparable = _previous != null && _width == width && _height == height;
+            var data = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            int index = 0, changed = 0;
+            try
             {
-                byte* row = scan0 + (y * stride);
-                for (int x = 0; x < w; x += 2)
+                for (int y = 0; y < height; y += 2)
                 {
-                    if (idx >= sampleSize) break;
-                    byte b = row[x * 4];
-                    byte g = row[x * 4 + 1];
-                    byte r = row[x * 4 + 2];
-
-                    // Grayscale intensity
-                    byte gray = (byte)((r * 30 + g * 59 + b * 11) / 100);
-                    currentSample[idx] = gray;
-
-                    if (_previousSample != null && idx < _previousSample.Length)
+                    byte* row = (byte*)data.Scan0 + y * data.Stride;
+                    for (int x = 0; x < width; x += 2)
                     {
-                        sampledTotal++;
-                        if (Math.Abs(gray - _previousSample[idx]) > 20)
-                        {
-                            changedPixels++;
-                        }
+                        byte value = (byte)((row[x * 4 + 2] * 30 + row[x * 4 + 1] * 59 + row[x * 4] * 11) / 100);
+                        current[index] = value;
+                        if (comparable && Math.Abs(value - _previous![index]) > 20) changed++;
+                        index++;
                     }
-                    idx++;
                 }
             }
-
-            _previousSample = currentSample;
-            _prevWidth = w;
-            _prevHeight = h;
-
-            return sampledTotal > 0 ? (double)changedPixels / sampledTotal : 0;
-        }
-        finally
-        {
-            bmp.UnlockBits(data);
+            finally { bitmap.UnlockBits(data); }
+            _previous = current; _width = width; _height = height;
+            return comparable && index > 0 ? (double)changed / index : 0;
         }
     }
 

@@ -7,6 +7,7 @@ namespace PokerAssistant.Core;
 public class Deck
 {
     private static readonly Card[] All52Cards;
+    private static readonly IReadOnlyList<Card> ReadOnlyCards;
 
     static Deck()
     {
@@ -19,9 +20,10 @@ public class Deck
             }
         }
         All52Cards = cards.ToArray();
+        ReadOnlyCards = Array.AsReadOnly(All52Cards);
     }
 
-    public static IReadOnlyList<Card> FullDeck => All52Cards;
+    public static IReadOnlyList<Card> FullDeck => ReadOnlyCards;
 
     private readonly List<Card> _cards;
     private readonly Random _rng;
@@ -35,8 +37,11 @@ public class Deck
 
     public Deck(IEnumerable<Card> excludeCards, Random? rng = null)
     {
+        ArgumentNullException.ThrowIfNull(excludeCards);
         _rng = rng ?? new Random();
         var excludeSet = new HashSet<Card>(excludeCards);
+        if (excludeSet.Any(c => (int)c.Rank is < 2 or > 14 || (int)c.Suit is < 0 or > 3))
+            throw new ArgumentException("유효하지 않은 제외 카드입니다.", nameof(excludeCards));
         _cards = All52Cards.Where(c => !excludeSet.Contains(c)).ToList();
         Shuffle();
     }

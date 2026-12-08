@@ -53,8 +53,8 @@ public static class OnnxModelBuilder
         public float[] Score { get; set; } = Array.Empty<float>();
     }
 
-    private static MLContext? _mlCtx;
-    public static MLContext GetMLContext() => _mlCtx ??= new MLContext(seed: 42);
+    private static readonly Lazy<MLContext> MlContext = new(() => new MLContext(seed: 42));
+    public static MLContext GetMLContext() => MlContext.Value;
 
     /// <summary>
     /// 랭크 및 슈트 ML.NET 모델이 없거나 force=true 이면 새로 빌드합니다.
@@ -103,7 +103,7 @@ public static class OnnxModelBuilder
 
         var dataView = mlCtx.Data.LoadFromEnumerable(samples);
 
-        // MapKeyToValue 없이 훈련 (PredictedLabel 디코딩은 추론 서비스에서 처리)
+        // native ML.NET 모델입니다. Score는 SdcaMaximumEntropy에서 계산한 클래스 확률입니다.
         var pipeline = mlCtx.Transforms.Conversion.MapValueToKey("Label", "Label")
             .Append(mlCtx.Transforms.NormalizeMinMax("Features"))
             .Append(mlCtx.MulticlassClassification.Trainers.SdcaMaximumEntropy(

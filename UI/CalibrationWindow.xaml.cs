@@ -15,6 +15,8 @@ public partial class CalibrationWindow : Window
     private readonly GameProfile _profile;
     private readonly Action<GameProfile> _onSaved;
     private Bitmap? _currentCapture;
+    private IntPtr _targetHwnd;
+    private bool _hasCaptureTarget;
 
     public CalibrationWindow(GameProfile profile, Action<GameProfile> onSaved)
     {
@@ -23,7 +25,13 @@ public partial class CalibrationWindow : Window
         _onSaved = onSaved;
 
         LoadSlidersFromProfile();
-        CapturePokerWindow();
+        Loaded += (_, _) => CapturePokerWindow();
+    }
+
+    public void SetCaptureTarget(IntPtr targetHwnd)
+    {
+        _targetHwnd = targetHwnd;
+        _hasCaptureTarget = true;
     }
 
     private void LoadSlidersFromProfile()
@@ -47,14 +55,17 @@ public partial class CalibrationWindow : Window
     private void CapturePokerWindow()
     {
         _currentCapture?.Dispose();
-
-        var windows = ScreenCaptureService.FindWindows(_profile.TargetWindowKeyword);
-        if (windows.Count > 0)
+        _currentCapture = null;
+        if (_hasCaptureTarget && _targetHwnd != IntPtr.Zero)
         {
-            _currentCapture = ScreenCaptureService.CaptureWindow(windows[0].Hwnd);
+            _currentCapture = ScreenCaptureService.CaptureWindow(_targetHwnd);
         }
-
-        if (_currentCapture == null)
+        else if (!_hasCaptureTarget)
+        {
+            var windows = ScreenCaptureService.FindWindows(_profile.TargetWindowKeyword);
+            if (windows.Count > 0) _currentCapture = ScreenCaptureService.CaptureWindow(windows[0].Hwnd);
+        }
+        else
         {
             int screenW = (int)SystemParameters.PrimaryScreenWidth;
             int screenH = (int)SystemParameters.PrimaryScreenHeight;
@@ -63,6 +74,8 @@ public partial class CalibrationWindow : Window
             var bounds = new System.Drawing.Rectangle(0, 0, screenW, screenH);
             _currentCapture = ScreenCaptureService.CaptureDesktopRegion(bounds);
         }
+
+        CapturedImage.Source = null;
 
         if (_currentCapture != null)
         {
@@ -167,12 +180,18 @@ public partial class CalibrationWindow : Window
 
     private void Save_Click(object sender, RoutedEventArgs e)
     {
-        _profile.HeroCardsRegion = new((float)HeroXSlider.Value, (float)HeroYSlider.Value, (float)HeroWSlider.Value, (float)HeroHSlider.Value);
-        _profile.BoardCardsRegion = new((float)BoardXSlider.Value, (float)BoardYSlider.Value, (float)BoardWSlider.Value, (float)BoardHSlider.Value);
-        _profile.TimerGaugeRegion = new((float)TimerXSlider.Value, (float)TimerYSlider.Value, (float)TimerWSlider.Value, (float)TimerHSlider.Value);
+        _profile.HeroCardsRegion = ValidBounds(HeroXSlider.Value, HeroYSlider.Value, HeroWSlider.Value, HeroHSlider.Value);
+        _profile.BoardCardsRegion = ValidBounds(BoardXSlider.Value, BoardYSlider.Value, BoardWSlider.Value, BoardHSlider.Value);
+        _profile.TimerGaugeRegion = ValidBounds(TimerXSlider.Value, TimerYSlider.Value, TimerWSlider.Value, TimerHSlider.Value);
 
         _onSaved?.Invoke(_profile);
         Close();
+    }
+
+    private static RectF ValidBounds(double x, double y, double width, double height)
+    {
+        x = Math.Clamp(x, 0, .99); y = Math.Clamp(y, 0, .99);
+        return new((float)x, (float)y, (float)Math.Clamp(width, .01, 1 - x), (float)Math.Clamp(height, .01, 1 - y));
     }
 
     private void Cancel_Click(object sender, RoutedEventArgs e)

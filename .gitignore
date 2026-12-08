@@ -15,6 +15,7 @@ runtimes/
 *.log
 startup.log
 test_out*.txt
+ui_smoke*.png
 
 ## IDE & Editor files
 .vs/

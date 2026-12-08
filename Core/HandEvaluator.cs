@@ -50,13 +50,16 @@ public static class HandEvaluator
 
     public static HandScore Evaluate(IReadOnlyList<Card> cards)
     {
+        ArgumentNullException.ThrowIfNull(cards);
+        if (cards.Count > 7) throw new ArgumentException("평가는 최대 7장까지 지원합니다.", nameof(cards));
+        ValidateCards(cards);
         if (cards.Count < 5)
         {
             return EvaluatePartial(cards);
         }
         if (cards.Count == 5)
         {
-            return Evaluate5(cards[0], cards[1], cards[2], cards[3], cards[4]);
+            return Evaluate5Unchecked(cards[0], cards[1], cards[2], cards[3], cards[4]);
         }
         if (cards.Count == 6)
         {
@@ -69,7 +72,7 @@ public static class HandEvaluator
                 five[2] = cards[combo[2]];
                 five[3] = cards[combo[3]];
                 five[4] = cards[combo[4]];
-                var score = Evaluate5(five[0], five[1], five[2], five[3], five[4]);
+                var score = Evaluate5Unchecked(five[0], five[1], five[2], five[3], five[4]);
                 if (score > best) best = score;
             }
             return best;
@@ -79,7 +82,7 @@ public static class HandEvaluator
             HandScore best = default;
             foreach (var combo in Combos7Choose5)
             {
-                var score = Evaluate5(
+                var score = Evaluate5Unchecked(
                     cards[combo[0]],
                     cards[combo[1]],
                     cards[combo[2]],
@@ -91,8 +94,7 @@ public static class HandEvaluator
             return best;
         }
 
-        // For more than 7 (rare fallback), take best 7
-        return Evaluate(cards.Take(7).ToArray());
+        throw new ArgumentException("지원하지 않는 카드 수입니다.", nameof(cards));
     }
 
     private static HandScore EvaluatePartial(IReadOnlyList<Card> cards)
@@ -101,20 +103,26 @@ public static class HandEvaluator
         {
             if (cards[0].Rank == cards[1].Rank)
             {
-                int score = (int)HandType.OnePair * 1_000_000 + (int)cards[0].Rank * 1000;
+                int score = (int)HandType.OnePair * 1_000_000 + (int)cards[0].Rank * 4096;
                 return new HandScore(HandType.OnePair, score, $"포켓 페어 ({cards[0].RankDisplay} Pair)");
             }
             int high = Math.Max((int)cards[0].Rank, (int)cards[1].Rank);
             int low = Math.Min((int)cards[0].Rank, (int)cards[1].Rank);
             bool suited = cards[0].Suit == cards[1].Suit;
             string sText = suited ? "수티드" : "오프수티드";
-            return new HandScore(HandType.HighCard, (int)HandType.HighCard * 1_000_000 + high * 100 + low,
+            return new HandScore(HandType.HighCard, high * 16 + low,
                 $"{cards[0].RankDisplay}{cards[1].RankDisplay} {sText}");
         }
         return new HandScore(HandType.HighCard, 0, "진행 중");
     }
 
     public static HandScore Evaluate5(Card c1, Card c2, Card c3, Card c4, Card c5)
+    {
+        ValidateCards(new[] { c1, c2, c3, c4, c5 });
+        return Evaluate5Unchecked(c1, c2, c3, c4, c5);
+    }
+
+    private static HandScore Evaluate5Unchecked(Card c1, Card c2, Card c3, Card c4, Card c5)
     {
         Span<Card> cards = stackalloc Card[5] { c1, c2, c3, c4, c5 };
         // Sort descending by rank
@@ -168,6 +176,7 @@ public static class HandEvaluator
 
         // Rank count frequencies
         Span<int> rankCounts = stackalloc int[15];
+        rankCounts.Clear();
         for (int i = 0; i < 5; i++)
         {
             rankCounts[(int)cards[i].Rank]++;
@@ -190,23 +199,23 @@ public static class HandEvaluator
             int kicker = 0;
             for (int i = 0; i < 5; i++)
                 if ((int)cards[i].Rank != fourRank) { kicker = (int)cards[i].Rank; break; }
-            int score = 7_000_000 + fourRank * 100 + kicker;
+            int score = 7_000_000 + fourRank * 16 + kicker;
             return new HandScore(HandType.FourOfAKind, score, $"포카드 ({RankName(fourRank)} Four of a Kind)");
         }
 
         if (threeRank > 0 && pair1 > 0)
         {
-            int score = 6_000_000 + threeRank * 100 + pair1;
+            int score = 6_000_000 + threeRank * 16 + pair1;
             return new HandScore(HandType.FullHouse, score, $"풀하우스 ({RankName(threeRank)}s full of {RankName(pair1)}s)");
         }
 
         if (isFlush)
         {
             int score = 5_000_000 +
-                        (int)cards[0].Rank * 10_000 +
-                        (int)cards[1].Rank * 1_000 +
-                        (int)cards[2].Rank * 100 +
-                        (int)cards[3].Rank * 10 +
+                        (int)cards[0].Rank * 65_536 +
+                        (int)cards[1].Rank * 4_096 +
+                        (int)cards[2].Rank * 256 +
+                        (int)cards[3].Rank * 16 +
                         (int)cards[4].Rank;
             return new HandScore(HandType.Flush, score, $"플러시 ({RankName((int)cards[0].Rank)} 하이)");
         }
@@ -228,7 +237,7 @@ public static class HandEvaluator
                     else if (k2 == 0) k2 = (int)cards[i].Rank;
                 }
             }
-            int score = 3_000_000 + threeRank * 1_000 + k1 * 10 + k2;
+            int score = 3_000_000 + threeRank * 256 + k1 * 16 + k2;
             return new HandScore(HandType.ThreeOfAKind, score, $"트리플 ({RankName(threeRank)} Set/Trips)");
         }
 
@@ -243,7 +252,7 @@ public static class HandEvaluator
                     break;
                 }
             }
-            int score = 2_000_000 + pair1 * 1_000 + pair2 * 50 + kicker;
+            int score = 2_000_000 + pair1 * 256 + pair2 * 16 + kicker;
             return new HandScore(HandType.TwoPair, score, $"투 페어 ({RankName(pair1)} & {RankName(pair2)})");
         }
 
@@ -259,17 +268,29 @@ public static class HandEvaluator
                     else if (k3 == 0) k3 = (int)cards[i].Rank;
                 }
             }
-            int score = 1_000_000 + pair1 * 10_000 + k1 * 100 + k2 * 10 + k3;
+            int score = 1_000_000 + pair1 * 4096 + k1 * 256 + k2 * 16 + k3;
             return new HandScore(HandType.OnePair, score, $"원 페어 ({RankName(pair1)} Pair)");
         }
 
         // High card
-        int hcScore = (int)cards[0].Rank * 10_000 +
-                      (int)cards[1].Rank * 1_000 +
-                      (int)cards[2].Rank * 100 +
-                      (int)cards[3].Rank * 10 +
+        int hcScore = (int)cards[0].Rank * 65_536 +
+                      (int)cards[1].Rank * 4_096 +
+                      (int)cards[2].Rank * 256 +
+                      (int)cards[3].Rank * 16 +
                       (int)cards[4].Rank;
         return new HandScore(HandType.HighCard, hcScore, $"하이 카드 ({RankName((int)cards[0].Rank)} High)");
+    }
+
+    private static void ValidateCards(IReadOnlyList<Card> cards)
+    {
+        for (int i = 0; i < cards.Count; i++)
+        {
+            var card = cards[i];
+            if ((int)card.Rank is < 2 or > 14 || (int)card.Suit is < 0 or > 3)
+                throw new ArgumentException("유효하지 않은 카드입니다.", nameof(cards));
+            for (int j = 0; j < i; j++)
+                if (card == cards[j]) throw new ArgumentException("중복 카드는 평가할 수 없습니다.", nameof(cards));
+        }
     }
 
     private static string RankName(int rank) => rank switch
