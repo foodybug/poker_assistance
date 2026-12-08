@@ -4,13 +4,17 @@ Windows WPF 앱입니다. 게임 창의 카드와 텍스트를 로컬에서 읽�
 
 ## 실행과 검증
 
-.NET 9 SDK 및 Windows Desktop 런타임이 필요합니다. OCR 네이티브 라이브러리는 Visual C++ 2019 이상 런타임을 사용합니다.
+[Windows x64 배포 ZIP](https://github.com/foodybug/poker_assistance/raw/refs/heads/main/releases/PokerAssistant-win-x64.zip)을 내려받아 모두 압축 해제한 뒤 `PokerAssistant.exe`를 실행할 수 있습니다. 배포본에는 .NET 런타임이 포함되어 SDK를 설치하지 않아도 됩니다. [빌드 파일과 체크섬](releases/README.md)을 함께 제공합니다.
+
+소스에서 빌드할 때는 .NET 9 SDK가 필요합니다. OCR 네이티브 라이브러리는 [Microsoft Visual C++ x64 재배포 패키지](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/)를 사용합니다.
 
 ```powershell
 dotnet build PokerAssistant.csproj
 .\run.bat
 dotnet .\bin\Debug\net9.0-windows\PokerAssistant.dll --test
 ```
+
+동일한 배포 ZIP은 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Publish-Windows.ps1`로 다시 생성합니다. Release/win-x64 자체 포함 빌드이며, 개인 기록·개인 모델·로그·시험 산출물을 제외하고 한국어 및 중립 영어 리소스를 포함합니다.
 
 개별 검증은 `--test engine`, `--test vision`, `--test context`, `--test ui`, `--test legacy`입니다. `--smoke-ui`는 실제 게임 화면을 캡처하지 않고 합성 수동 상태를 넣어 WPF 렌더링과 후보 EV 표시를 검증한 뒤 종료합니다. 결과 이미지는 실행 디렉터리의 `ui_smoke.png`, `ui_smoke_bottom.png`입니다.
 
@@ -61,3 +65,25 @@ dotnet .\bin\Debug\net9.0-windows\PokerAssistant.dll --test
 |---|---|
 | eng.traineddata | `7D4322BD2A7749724879683FC3912CB542F19906C83BCC1A52132556427170B2` |
 | kor.traineddata | `6B85E11D9BBF07863B97B3523B1B112844C43E713DF8B66418A081FD1060B3B2` |
+
+## 내 플레이 기록과 자동 실행
+
+화면 아래 `내 플레이 에이전트`에서 개인 행동을 기록·학습·실행합니다. 기존 전술 추천과 별도로 **본인이 선택했던 행동과 베팅 크기를 모방**합니다. 잘못된 선택도 모방할 수 있으며, 개인 모델의 검증 정확도는 기록 재현 지표입니다.
+
+1. WPL 게임 창과 카드·상황 영역을 보정합니다. 실제 자동 실행에는 카드/상황 수동 보완을 해제하고 화면에서 최신 상태를 확인할 수 있어야 합니다.
+2. 에이전트의 `게임 버튼 / 베팅 입력칸 보정`에서 폴드·체크·콜·베팅·레이즈·올인 버튼을 지정합니다. 같은 위치가 체크/콜 또는 베팅/레이즈로 바뀌는 경우 각 행동에 동일한 영역을 지정할 수 있습니다. 금액 입력칸은 숫자 부분을 지정하고, 입력값이 총베팅인지 추가 금액인지 실제 클라이언트에 맞춥니다.
+3. `플레이 기록`을 켜고 직접 플레이합니다. 클릭 직전의 상태와 실제 행동을 함께 저장합니다. 입력 내용 전체나 다른 프로그램의 키 입력은 기록하지 않습니다. 지연 전달된 클릭은 최근 2초의 클릭 이전 snapshot으로 연결합니다.
+4. 스택·총베팅 변화 또는 내 액션 표식을 서로 다른 후속 화면 2개에서 확인해야 사람의 확정 기록이 됩니다. 체크·폴드 표식이 없거나 금액이 불명확하면 검토 대기로 남거나 시간 초과로 제외됩니다. 내 좌석의 액션/스택/베팅 영역도 보정하면 확인에 도움이 됩니다.
+5. `기록 검토`에서 행동 직전의 카드·팟·콜과 실제 행동을 확인합니다. 대기 기록은 실제 금액을 입력해 확정하거나 제외할 수 있습니다. 현재 화면이 실제 행동 직전 상태일 때만 수동 라벨을 추가하세요. 이미 행동이 끝난 화면을 행동 전 상태로 표시하지 않습니다.
+6. 최소 20개의 확정된 사람 기록을 모은 뒤 `확정 기록으로 학습`을 누릅니다. 두 종류 이상의 행동과 행동별 최소 3개 기록이 필요합니다. 서로 다른 핸드/세션의 분리 검증과 현재 상황에 대한 유사 사례가 부족하면 모델을 저장해도 실행은 보류합니다. 더 많은 다양한 포지션·스트리트·상대 액션 기록이 필요할 수 있습니다.
+7. 처음에는 `모의 실행`으로 선택과 금액을 검토할 수 있습니다. WPL 자동 클릭을 원하면 `학습한 플레이 자동 실행`을 선택하고 최소 신뢰도·1회 최대 추가 투입액·세션 최대 행동 수를 설정한 후 `에이전트 세션 시작`을 누르고 게임 창으로 돌아갑니다. **앱을 켜는 것만으로 실행하지 않습니다.** 최대 투입액 0은 지불 행동을 허용하지 않습니다.
+8. `매 행동 승인` 모드에서는 승인 버튼을 누른 뒤 5초 안에 게임 창으로 돌아가면 같은 결정 한 건을 실행합니다. 모든 실행은 실제 내 턴·최신 화면·대상 프로세스·게임 창 포커스·버튼 가림을 재검사합니다. 베팅 입력은 숫자를 다시 OCR하여 일치할 때만 행동 버튼을 누릅니다.
+9. **F8 또는 빨간 중지 버튼**으로 기록과 실행을 중지합니다. 사용자가 보정한 행동 버튼이나 금액 입력칸을 직접 조작하면 자동 세션을 멈춥니다. 대상·프로필·금액 단위·영역·모델·실행 설정이 바뀌어도 실행을 중지합니다. 재시작은 사용자가 세션 시작 버튼으로 합니다.
+
+기록·설정·개인 모델은 `%LOCALAPPDATA%/PokerAssistant/Agent`에 저장합니다. `plays.jsonl`은 같은 기록 Id의 최신 이벤트가 현재 상태인 로컬 일지이고, `.paimodel`은 버전·특징 스키마·프로필·검증 결과를 포함한 개인 모델입니다. 세션 실행 여부는 저장하지 않습니다. Agent/Simulation 출처와 미확정/제외 기록은 사람 학습에 포함하지 않습니다. 실행 기록도 후속 증거가 없으면 실제 플레이로 확정하지 않습니다. 저장 폴더를 외부에서 변경하거나 개인 모델을 복원한 경우 앱을 다시 시작하세요.
+
+개인 모델은 ML.NET 다중 행동 분류와 유사한 본인 기록의 정규화된 베팅 크기를 사용합니다. 알 수 없는 상황·부족한 유사 사례·낮은 검증 정확도·불법 레이즈·사이드팟·입력값 불일치에는 다른 전략으로 대체하지 않고 보류합니다. 모델이 제안한 금액을 게임 입력칸이 다르게 반올림하면 행동 버튼을 누르지 않습니다.
+
+검증 명령은 `--test recording`, `--test learning`, `--test agent`, `--test agent-integration`, `--test agent-audit`입니다. 테스트는 모의 입력 장치를 사용하며 실제 WPL 창에 클릭하거나 키를 입력하지 않습니다. 현재 개인 플레이 데이터가 제공되지 않았으므로 사용자의 모델 학습 결과나 실제 WPL 조작 성공률을 측정한 상태는 아닙니다.
+
+사용한 API: [ML.NET 모델 학습·평가·저장](https://learn.microsoft.com/en-us/dotnet/machine-learning/tutorials/github-issue-classification), [PredictionEngine 스레드 제약](https://learn.microsoft.com/en-us/dotnet/api/microsoft.ml.predictionengine-2), [Win32 SendInput](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput), [마우스 관측 후크](https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelmouseproc).

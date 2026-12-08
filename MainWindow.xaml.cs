@@ -74,6 +74,7 @@ public partial class MainWindow : Window
             if (!App.IsSmokeTest) _profileManager.LoadProfile();
             PlatformComboBox.SelectedIndex = _profileManager.CurrentProfile.Name.Contains("Netmarble") ? 0 : _profileManager.CurrentProfile.Name.Contains("Winjoy") ? 1 : 2;
             InitializeAnalysisControls();
+            InitializeAgentControls();
             if (App.IsSmokeTest) { LoadSmokeTestState(); return; }
             LogStartup("Initializing turn detector...");
             InitTurnDetector();
@@ -734,6 +735,7 @@ public partial class MainWindow : Window
         _freshnessTimer.Stop();
         _periodicTimer.Stop();
         _turnDetector?.Dispose();
+        CloseAgentServices();
         _ = Task.Run(async () =>
         {
             await _captureGate.WaitAsync();

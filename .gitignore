@@ -16,6 +16,11 @@ runtimes/
 startup.log
 test_out*.txt
 ui_smoke*.png
+AgentData/
+*.plays.jsonl
+*.policy.zip
+plays.jsonl
+*.paimodel
 
 ## IDE & Editor files
 .vs/

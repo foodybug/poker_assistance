@@ -45,6 +45,8 @@
                     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right">
                         <Button x:Name="TopmostBtn" Content="📌" ToolTip="항상 위에 고정" Width="28" Height="28" 
                                 Background="#1E293B" Foreground="#38BDF8" BorderThickness="0" Margin="2,0" Cursor="Hand" Click="Topmost_Click"/>
+                        <Button Content="■" ToolTip="플레이 에이전트 / 기록 중지 (F8)" Width="28" Height="28"
+                                Background="#7F1D1D" Foreground="White" BorderThickness="0" Margin="2,0" Click="AgentStop_Click"/>
                         <Button Content="⚙️" ToolTip="전체 영역 캘리브레이션 창" Width="28" Height="28" 
                                 Background="#1E293B" Foreground="#94A3B8" BorderThickness="0" Margin="2,0" Cursor="Hand" Click="Calibration_Click"/>
                         <Button Content="—" ToolTip="최소화" Width="28" Height="28" 
@@ -75,6 +77,7 @@
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                         <!-- 8. Pot / Position Adjusters & Footer -->
+                        <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
 
@@ -448,6 +451,74 @@
                                 FontWeight="Bold" Padding="0,8" BorderThickness="0" Cursor="Hand" Click="ManualCapture_Click"/>
                         <TextBlock x:Name="ObservedStateText" Foreground="#CBD5E1" FontSize="11" TextWrapping="Wrap" Margin="0,8,0,4"/>
                         <TextBlock x:Name="RecognitionStatusText" Foreground="#94A3B8" FontSize="10" TextWrapping="Wrap"/>
+                    </StackPanel>
+                </Border>
+                <Border Grid.Row="9" Background="#161D2C" CornerRadius="10" Padding="12" Margin="0,10,0,0" BorderBrush="#A78BFA" BorderThickness="1">
+                    <StackPanel>
+                        <TextBlock Text="내 플레이 에이전트" Foreground="#C4B5FD" FontSize="15" FontWeight="Bold" Margin="0,0,0,6"/>
+                        <TextBlock Text="내가 실제로 선택한 행동을 기록하고, 비슷한 상황의 선택과 베팅 크기를 학습합니다." Foreground="#CBD5E1" FontSize="11" TextWrapping="Wrap"/>
+                        <WrapPanel Margin="0,8,0,4">
+                            <CheckBox x:Name="AgentRecordingCheck" Content="플레이 기록" Foreground="#E2E8F0" Margin="0,4,12,4" Checked="AgentRecording_Changed" Unchecked="AgentRecording_Changed"/>
+                            <Button x:Name="AgentTrainButton" Content="확정 기록으로 학습" Click="AgentTrain_Click" Padding="8,4" Margin="0,0,6,0"/>
+                            <Button Content="저장 폴더" Click="AgentOpenFolder_Click" Padding="8,4"/>
+                        </WrapPanel>
+                        <TextBlock x:Name="AgentDataStatusText" Foreground="#94A3B8" FontSize="10" TextWrapping="Wrap"/>
+                        <TextBlock x:Name="AgentTrainingStatusText" Foreground="#93C5FD" FontSize="11" TextWrapping="Wrap" Margin="0,4,0,6"/>
+                        <Expander Header="기록 검토 / 실제 행동 직접 표시" Foreground="#CBD5E1">
+                            <StackPanel Margin="0,6,0,6">
+                                <ListBox x:Name="AgentPlaysList" Height="100" Background="#0F172A" Foreground="#E2E8F0" DisplayMemberPath="Label" SelectionChanged="AgentRecordSelection_Changed"/>
+                                <TextBlock x:Name="AgentSelectedPlayText" Foreground="#CBD5E1" FontSize="10" TextWrapping="Wrap" Margin="0,4,0,4"/>
+                                <UniformGrid Columns="2" Margin="0,6,0,4">
+                                    <ComboBox x:Name="RecordedActionComboBox" SelectedIndex="0" Margin="2">
+                                        <ComboBoxItem Content="폴드" Tag="Fold"/><ComboBoxItem Content="체크" Tag="Check"/><ComboBoxItem Content="콜" Tag="Call"/>
+                                        <ComboBoxItem Content="베팅" Tag="Bet"/><ComboBoxItem Content="레이즈" Tag="Raise"/><ComboBoxItem Content="올인" Tag="AllIn"/>
+                                    </ComboBox>
+                                    <TextBox x:Name="RecordedAmountInput" ToolTip="실제 추가 투입액. 레이즈도 콜 포함 추가 금액." Background="#1E293B" Foreground="White" Padding="5" Margin="2"/>
+                                </UniformGrid>
+                                <UniformGrid Columns="3">
+                                    <Button Content="실제 행동 수동 기록" Click="AgentAddLabel_Click" Margin="2" Padding="3"/>
+                                    <Button Content="대기 기록 확정" Click="AgentConfirmRecord_Click" Margin="2" Padding="3"/>
+                                    <Button Content="선택 기록 제외" Click="AgentRejectRecord_Click" Margin="2" Padding="3"/>
+                                </UniformGrid>
+                            </StackPanel>
+                        </Expander>
+                        <Expander Header="게임 버튼 / 베팅 입력칸 보정" Foreground="#CBD5E1" Margin="0,4,0,6">
+                            <StackPanel Margin="0,6,0,4">
+                                <UniformGrid Columns="3">
+                                    <Button Content="폴드 버튼" Tag="Fold" Click="AgentSetButton_Click" Margin="2" Padding="3"/>
+                                    <Button Content="체크 버튼" Tag="Check" Click="AgentSetButton_Click" Margin="2" Padding="3"/>
+                                    <Button Content="콜 버튼" Tag="Call" Click="AgentSetButton_Click" Margin="2" Padding="3"/>
+                                    <Button Content="베팅 버튼" Tag="Bet" Click="AgentSetButton_Click" Margin="2" Padding="3"/>
+                                    <Button Content="레이즈 버튼" Tag="Raise" Click="AgentSetButton_Click" Margin="2" Padding="3"/>
+                                    <Button Content="올인 버튼" Tag="AllIn" Click="AgentSetButton_Click" Margin="2" Padding="3"/>
+                                </UniformGrid>
+                                <Button Content="베팅 금액 입력칸 지정" Click="AgentSetAmountRegion_Click" Margin="2,6,2,4" Padding="4"/>
+                                <CheckBox x:Name="AgentRaiseToCheck" Content="금액 입력값이 현재 스트리트 총베팅(raise to)" IsChecked="True" Foreground="#CBD5E1" Margin="2" Checked="AgentSettings_Changed" Unchecked="AgentSettings_Changed"/>
+                            </StackPanel>
+                        </Expander>
+                        <ComboBox x:Name="AgentModeComboBox" SelectedIndex="2" SelectionChanged="AgentSettings_Changed" Margin="0,4,0,8">
+                            <ComboBoxItem Content="모의 실행 · 클릭하지 않음" Tag="DryRun"/>
+                            <ComboBoxItem Content="매 행동 승인 후 실행" Tag="ConfirmEach"/>
+                            <ComboBoxItem Content="학습한 플레이 자동 실행" Tag="Automatic"/>
+                        </ComboBox>
+                        <UniformGrid Columns="2">
+                            <StackPanel Margin="2"><TextBlock Text="학습 최소 사례 수" Foreground="#94A3B8" FontSize="10"/>
+                                <TextBox x:Name="AgentMinimumExamplesInput" Text="20" Padding="5" TextChanged="AgentSettings_Changed"/></StackPanel>
+                            <StackPanel Margin="2"><TextBlock Text="최소 예측 신뢰도 (0~1)" Foreground="#94A3B8" FontSize="10"/>
+                                <TextBox x:Name="AgentConfidenceInput" Text="0.8" Padding="5" TextChanged="AgentSettings_Changed"/></StackPanel>
+                            <StackPanel Margin="2"><TextBlock Text="1회 최대 추가 투입 (현재 단위)" Foreground="#94A3B8" FontSize="10"/>
+                                <TextBox x:Name="AgentMaximumAmountInput" Text="0" Padding="5" TextChanged="AgentSettings_Changed"/></StackPanel>
+                            <StackPanel Margin="2"><TextBlock Text="세션 최대 행동 횟수" Foreground="#94A3B8" FontSize="10"/>
+                                <TextBox x:Name="AgentMaximumActionsInput" Text="100" Padding="5" TextChanged="AgentSettings_Changed"/></StackPanel>
+                        </UniformGrid>
+                        <CheckBox x:Name="AgentAllowAllInCheck" Content="이번 설정에서 올인 허용" Foreground="#CBD5E1" Margin="2,6,2,6" Checked="AgentSettings_Changed" Unchecked="AgentSettings_Changed"/>
+                        <UniformGrid Columns="2">
+                            <Button Content="에이전트 세션 시작" Click="AgentStart_Click" Background="#6D28D9" Foreground="White" FontWeight="Bold" Margin="2" Padding="8"/>
+                            <Button Content="중지 (F8)" Click="AgentStop_Click" Background="#991B1B" Foreground="White" FontWeight="Bold" Margin="2" Padding="8"/>
+                        </UniformGrid>
+                        <Button x:Name="AgentApproveButton" Content="이번 행동 승인 · 5초 안에 게임 창으로 복귀" Click="AgentApprove_Click" Margin="2,6,2,4" Padding="6" IsEnabled="False"/>
+                        <TextBlock x:Name="AgentPredictionText" Foreground="#C4B5FD" FontSize="12" TextWrapping="Wrap" Margin="0,6,0,4"/>
+                        <TextBlock x:Name="AgentStatusText" Text="기록과 실행이 꺼져 있습니다." Foreground="#E2E8F0" FontSize="11" TextWrapping="Wrap"/>
                     </StackPanel>
                 </Border>
             </Grid>

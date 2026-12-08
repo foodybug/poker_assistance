@@ -29,6 +29,8 @@ public record TableState
     public double? CallAmount { get; init; }
     public double? HeroStack { get; init; }
     public double? HeroCommittedBet { get; init; }
+    public PlayerActionType HeroAction { get; init; }
+    public double HeroActionConfidence { get; init; }
     public double? EffectiveStack { get; init; }
     public double? BigBlind { get; init; }
     public string AmountUnit { get; init; } = "칩";

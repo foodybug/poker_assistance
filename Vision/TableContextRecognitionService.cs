@@ -68,6 +68,8 @@ public sealed class TableContextRecognitionService : IDisposable
                 ? 0 : Amount(callText, "콜");
             var heroStack = Amount(ReadRegion(frame, profile.HeroStackRegion, "내 스택", warnings), "내 스택", false);
             double? heroCommittedBet = null;
+            PlayerActionType heroAction = PlayerActionType.Unknown;
+            double heroActionConfidence = 0;
 
             bool heroTurn = false;
             if (profile.ActionButtonsOcrEnabled)
@@ -122,6 +124,8 @@ public sealed class TableContextRecognitionService : IDisposable
                 {
                     heroStack ??= stack;
                     heroCommittedBet = bet;
+                    heroAction = action;
+                    heroActionConfidence = actionText?.Confidence ?? 0;
                     continue;
                 }
                 seats.Add(new PlayerObservation
@@ -139,6 +143,7 @@ public sealed class TableContextRecognitionService : IDisposable
             bool allSeatsCalibrated = configuredSeats.Count == (profile.SeatRegions?.Count ?? 0) && configuredSeats.Count >= 2;
             var heroSeats = configuredSeats.Where(s => s.IsHero).ToArray();
             if (heroSeats.Length != 1) heroCommittedBet = null;
+            if (heroSeats.Length != 1) { heroAction = PlayerActionType.Unknown; heroActionConfidence = 0; }
             if (!position.HasValue && heroSeats.Length == 1 && dealerSeats.Count == 1 &&
                 allSeatsCalibrated && occupiedSeats.Count == configuredSeats.Count)
             {
@@ -161,6 +166,7 @@ public sealed class TableContextRecognitionService : IDisposable
             return new TableState
             {
                 PotSize = pot, CallAmount = call, HeroStack = heroStack, HeroCommittedBet = heroCommittedBet, EffectiveStack = effective,
+                HeroAction = heroAction, HeroActionConfidence = heroActionConfidence,
                 BigBlind = bigBlind, AmountUnit = profile.AmountsDisplayedInBigBlinds ? "BB" : "칩",
                 HeroPosition = position, OpponentCount = opponentCount, Opponents = seats,
                 LastOpponentAction = actions.Length == 1 ? actions[0].Action : PlayerActionType.Unknown,
@@ -169,6 +175,15 @@ public sealed class TableContextRecognitionService : IDisposable
                 ContextConfidence = confidences.Count == 0 ? 0 : confidences.Average(),
                 Warnings = warnings.Distinct().ToArray(), Status = "화면 컨텍스트 관측"
             };
+        }
+    }
+
+    public OcrTextResult? ReadConfiguredText(Bitmap frame, OcrRegionConfig region)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return ReadRegion(frame, region, "에이전트 금액 입력", new List<string>());
         }
     }
 

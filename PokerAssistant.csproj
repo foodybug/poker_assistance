@@ -25,7 +25,7 @@
     <Content Include="Assets\Ocr\**" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
-  <Target Name="PostBuild" AfterTargets="PostBuildEvent">
+  <Target Name="PostBuild" AfterTargets="PostBuildEvent" Condition="'$(CopyBuildOutputToProjectRoot)' != 'false'">
     <ItemGroup>
       <RootRuntimeFile Include="$(TargetDir)**\*.dll;$(TargetDir)*.exe;$(TargetDir)*.pdb;$(TargetDir)*.deps.json;$(TargetDir)*.runtimeconfig.json" />
     </ItemGroup>

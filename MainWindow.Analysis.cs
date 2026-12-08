@@ -18,6 +18,7 @@ namespace PokerAssistant;
 public partial class MainWindow
 {
     private readonly SemaphoreSlim _captureGate = new(1, 1);
+    private readonly SemaphoreSlim _visionGate = new(1, 1);
     private readonly TableContextRecognitionService _contextRecognition = new();
     private readonly TableStateTracker _stateTracker = new();
     private readonly System.Windows.Threading.DispatcherTimer _inputDebounce = new() { Interval = TimeSpan.FromMilliseconds(350) };
@@ -32,7 +33,7 @@ public partial class MainWindow
     private bool _pendingManualCapture;
     private int _pendingManualAttempt;
 
-    private record FrameReadout(TableState State, string Diagnostics, BitmapSource? Hero,
+    private record FrameReadout(TableState State, TableState RawState, string Diagnostics, BitmapSource? Hero,
         BitmapSource? Board, BitmapSource? Gauge, BitmapSource? Pot);
 
     private void InitializeAnalysisControls()
@@ -72,6 +73,7 @@ public partial class MainWindow
 
     private void ResetObservedState()
     {
+        InvalidateAgentTarget("대상·프로필·인식 영역이 변경되어 에이전트를 중지했습니다.");
         _targetVersion++;
         _requestVersion++;
         _latestState = new();
@@ -112,6 +114,10 @@ public partial class MainWindow
         {
             var readout = await Task.Run(() =>
             {
+                _visionGate.Wait();
+                try
+                {
+                if (_closing || targetVersion != Volatile.Read(ref _targetVersion)) return null;
                 using var frame = suppliedFrame ?? detector?.CaptureCurrentTarget();
                 if (frame == null) return null;
                 DateTime capturedAtUtc = suppliedFrame == null ? DateTime.UtcNow : frameCapturedAtUtc ?? DateTime.UtcNow;
@@ -123,10 +129,13 @@ public partial class MainWindow
                 var cards = CardRecognitionEngine.RecognizeTableState(frame, profile);
                 var context = _contextRecognition.Recognize(frame, profile);
                 var observation = TableObservationAssembler.Compose(context, cards, capturedAtUtc, manualHero, manualBoard);
+                if (_closing || targetVersion != Volatile.Read(ref _targetVersion)) return null;
                 var state = _stateTracker.Update(observation);
-                return new FrameReadout(state, cards.DiagnosticDetails,
+                return new FrameReadout(state, observation, cards.DiagnosticDetails,
                     CropPreview(frame, profile.HeroCardsRegion), CropPreview(frame, profile.BoardCardsRegion),
                     CropPreview(frame, profile.TimerGaugeRegion), CropPreview(frame, profile.PotRegion));
+                }
+                finally { _visionGate.Release(); }
             });
             if (_closing || version != _requestVersion || targetVersion != _targetVersion) return;
             if (readout == null)
@@ -137,6 +146,7 @@ public partial class MainWindow
             }
             _latestState = readout.State;
             _manualSession = manual;
+            ObservePersonalPlay(readout.State, readout.RawState);
             retryManual = manual && confirmationAttempt < 2 && (!readout.State.IsStable || readout.State.ContextConfidence == 0);
             HeroPreviewImage.Source = readout.Hero;
             BoardPreviewImage.Source = readout.Board;
@@ -149,11 +159,13 @@ public partial class MainWindow
             TimerInspectText.Text = readout.State.IsHeroTurn ? "내 턴 관측" : "내 턴 재확인 중";
             if (ManualContextCheck.IsChecked != true) ApplyObservedInputs(readout.State);
             await AnalyzeStateAsync(ReadEffectiveState(manual), version);
+            if (!_closing && version == _requestVersion) await HandleAgentObservationAsync(readout.State, readout.RawState);
             if (!_closing && version == _requestVersion)
                 PeriodicStatusText.Text = $"화면 확인 {DateTime.Now:HH:mm:ss} · {(readout.State.IsStable ? "카드 안정" : "다음 프레임 확인 중")}";
         }
         catch (Exception ex)
         {
+            StopAgentSession("화면 분석 오류로 실행을 중지했습니다.");
             LogStartup($"[Analysis] {ex}");
             if (!_closing && version == _requestVersion) ShowWaiting($"화면 분석 실패: {ex.Message}");
         }
@@ -307,6 +319,7 @@ public partial class MainWindow
     private void AnalysisMode_Changed(object sender, RoutedEventArgs e)
     {
         if (!IsLoaded || _applyingInputs) return;
+        StopAgentSession("카드·상황 입력 모드가 변경되어 에이전트를 중지했습니다.");
         if (sender == ManualContextCheck && ManualContextCheck.IsChecked != true) ApplyObservedInputs(_latestState);
         if (sender == ManualCardsCheck)
         {

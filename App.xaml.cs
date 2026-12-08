@@ -51,7 +51,12 @@ public partial class App : System.Windows.Application
                 ["engine"] = Tests.EngineRegressionTests.RunAllTests,
                 ["vision"] = Tests.VisionRegressionTests.RunAllTests,
                 ["context"] = Tests.TableContextRegressionTests.RunAllTests,
-                ["ui"] = Tests.UiRegressionTests.RunAllTests
+                ["ui"] = Tests.UiRegressionTests.RunAllTests,
+                ["recording"] = Tests.PlayRecordingTests.RunAllTests,
+                ["learning"] = Tests.ImitationLearningTests.RunAllTests,
+                ["agent"] = Tests.AgentExecutionTests.RunAllTests,
+                ["agent-integration"] = Tests.AgentIntegrationTests.RunAllTests,
+                ["agent-audit"] = Tests.AgentAuditTests.RunAllTests
             };
             int result = 0;
             if (group != "all" && !suites.ContainsKey(group)) result = 1;
