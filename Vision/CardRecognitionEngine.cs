@@ -54,7 +54,8 @@ public class CardRecognitionEngine
         return svc;
     }
 
-    public static RecognitionResult RecognizeTableState(System.Drawing.Bitmap frame, GameProfile profile)
+    public static RecognitionResult RecognizeTableState(System.Drawing.Bitmap frame, GameProfile profile, bool recognizeLegacyPot = true,
+        CardRecognitionCache? cache = null)
     {
         var heroCards = new List<Card>();
         var boardCards = new List<Card>();
@@ -79,33 +80,36 @@ public class CardRecognitionEngine
                 profile.BoardCardsRegion.Height
             );
 
-            using var potBmp = ScreenCaptureService.CropRegion(
-                frame,
-                profile.PotRegion.X,
-                profile.PotRegion.Y,
-                profile.PotRegion.Width,
-                profile.PotRegion.Height
-            );
-
-            var hero = DetectHeroCardsDetailed(heroBmp);
+            CardModelState ModelState() => new(OnnxService.IsInitialized, OnnxService.HasRankModel, OnnxService.HasSuitModel);
+            var hero = cache == null ? DetectHeroCardsDetailed(heroBmp)
+                : cache.GetOrAdd(heroBmp, CardRegionRole.Hero, ModelState(), DetectHeroCardsDetailed);
             heroCards = hero.Cards;
             diag = hero.Diagnostics;
 
             bool heroDetected = heroCards.Count >= 2;
-            var board = DetectBoardCardsDetailed(boardBmp);
+            var board = cache == null ? DetectBoardCardsDetailed(boardBmp)
+                : cache.GetOrAdd(boardBmp, CardRegionRole.Board, ModelState(), DetectBoardCardsDetailed);
             boardCards = board.Cards;
             diag += " | " + board.Diagnostics;
             bool boardDetected = boardCards.Count >= 3;
 
-            var pot = PotRecognitionEngine.RecognizePot(potBmp);
-            double potAmount = pot.Amount;
+            // 실시간 파이프라인의 금액은 TableContextRecognitionService에서 한 번만 읽습니다.
+            // 기존 이미지 검증 호출에만 레거시 금액 OCR을 호환용으로 남깁니다.
+            PotRecognitionEngine.PotResult? pot = null;
+            if (recognizeLegacyPot)
+            {
+                using var potBmp = ScreenCaptureService.CropRegion(frame, profile.PotRegion.X, profile.PotRegion.Y,
+                    profile.PotRegion.Width, profile.PotRegion.Height);
+                pot = PotRecognitionEngine.RecognizePot(potBmp);
+            }
+            double potAmount = pot?.Amount ?? 0;
             bool uniqueCards = heroCards.Concat(boardCards).Distinct().Count() == heroCards.Count + boardCards.Count;
             bool valid = hero.IsComplete && board.IsComplete && uniqueCards;
             if (!uniqueCards) diag += " | 동일 카드 중복: 분석 보류";
 
             if (heroDetected)
             {
-                status = $"내 카드: {string.Join(" ", heroCards)} (고정밀 비전 인식 완료)";
+                status = $"내 카드: {string.Join(" ", heroCards)}";
                 if (boardDetected) status += $" | 보드: {string.Join(" ", boardCards)}";
                 if (potAmount > 0)
                 {
@@ -123,12 +127,13 @@ public class CardRecognitionEngine
             {
                 status = "내 카드 미인식. [🎴 내 카드 지정] 버튼으로 카드 2장을 드래그해주세요.";
             }
+            if (!valid) status += " · 카드 인식 미확정: 부분 인식·중복 또는 영역 보정을 확인하세요.";
 
             return new RecognitionResult(heroCards, boardCards, potAmount, 0, heroDetected, boardDetected, status, diag)
             {
                 HeroConfidence = hero.Confidence,
                 BoardConfidence = board.Confidence,
-                PotConfidence = pot.Confidence,
+                PotConfidence = pot?.Confidence ?? 0,
                 IsValid = valid
             };
         }
@@ -332,10 +337,24 @@ public class CardRecognitionEngine
         string bestDiag = "";
         Rect? bestBox = null;
 
+        var evaluated = new List<(Rect Box, bool IsMerged10, EvaluationResult Evaluation)>();
         foreach (var cand in candidatesToTest)
         {
             using var normMat = NormalizeCandidate(binaryMat, cand.Box);
             var eval = EvaluateRankHybrid(normMat, cand.Box, cand.IsMerged10, binaryMat);
+            evaluated.Add((cand.Box, cand.IsMerged10, eval));
+        }
+
+        var joinedTens = evaluated.Where(c => c.IsMerged10 && c.Evaluation.Rank == Rank.Ten && c.Evaluation.Confidence >= .55)
+            .Where(c => baseCandidates.Any(left => baseCandidates.Any(right =>
+                left.Box != right.Box && c.Box.Contains(left.Box) && c.Box.Contains(right.Box) &&
+                LooksLikeTenDigitPair(binaryMat, left.Box, right.Box)))).ToArray();
+        foreach (var cand in evaluated)
+        {
+            // 10 안의 0을 6/9로, 1을 단독 랭크로 고르는 오류를 막습니다.
+            // 실제 두 자리 모양과 템플릿이 함께 확인된 경우에만 구성 숫자를 제외합니다.
+            if (!cand.IsMerged10 && joinedTens.Any(ten => ten.Box.Contains(cand.Box))) continue;
+            var eval = cand.Evaluation;
 
             double score = eval.Confidence;
             if (cand.Box.Height >= 14 && cand.Box.Height <= zoneH * 0.70) score += 0.03;
@@ -352,16 +371,34 @@ public class CardRecognitionEngine
 
         if (maxConfidence < 0.48 || bestBox == null)
         {
-            return new(null, 0, hasFace || maxConfidence >= 0.35, $"{tag}: 신뢰도 미달 ({maxConfidence:P0})");
+            bool hasCardEvidence = hasFace || maxConfidence >= 0.35 && HasCardSurfaceColorEvidence(mat);
+            return new(null, 0, hasCardEvidence, $"{tag}: 신뢰도 미달 ({maxConfidence:P0})");
         }
 
         // 7. Universal Robust Suit Classification
         var (detectedSuit, suitConfidence, suitDiag) = ClassifySuitUniversal(mat, binaryMat, bestBox.Value, contours);
         if (!detectedSuit.HasValue || suitConfidence < 0.55)
-            return new(null, 0, true, $"{tag}: 무늬 미확정 ({suitDiag})");
+        {
+            // 빈 슬롯의 펠트 로고에도 랭크와 비슷한 글자가 있습니다. 카드 면이나
+            // 덱 배경의 면적 근거 없이 글자만 검출한 경우를 부분 카드로 만들지 않습니다.
+            bool hasCardEvidence = hasFace || HasCardSurfaceColorEvidence(mat);
+            return new(null, 0, hasCardEvidence, hasCardEvidence
+                ? $"{tag}: 무늬 미확정 ({suitDiag})"
+                : $"{tag}: 빈 슬롯 배경 글자 (카드 면/무늬 근거 없음)");
+        }
         var card = new Card(bestRank, detectedSuit.Value);
         double confidence = Math.Min(Math.Clamp(maxConfidence, 0, 1), suitConfidence);
         return new(card, confidence, true, $"{tag}: {card.DisplayText} ({confidence:P0}, {bestDiag}, {suitDiag})");
+    }
+
+    private static bool LooksLikeTenDigitPair(Mat binary, Rect left, Rect right)
+    {
+        if (left.Right > right.Left || left.Width >= right.Width || left.Width > left.Height * .5 ||
+            right.Width < right.Height * .30 || right.Width > right.Height * .85) return false;
+        using var leftGlyph = NormalizeCandidate(binary, left);
+        using var rightGlyph = NormalizeCandidate(binary, right);
+        return ExtractTopology(leftGlyph, left, false).HoleCount == 0 &&
+            ExtractTopology(rightGlyph, right, false).HoleCount == 1;
     }
 
     private static Rect FindCardFace(Mat mat)
@@ -395,7 +432,9 @@ public class CardRecognitionEngine
                 double contourArea = Cv2.ContourArea(c);
                 double fillRatio = contourArea / Math.Max(1, area);
 
-                if (r.Width >= mat.Width * 0.28 && r.Height >= mat.Height * 0.40 &&
+                // 카드 면은 슬롯의 상당 부분을 차지합니다. 큰 숫자 '8'의 바깥 윤곽을
+                // 카드 사각형으로 자르면 숫자 전체가 테두리로 제거되어 인식이 사라집니다.
+                if (r.Width >= mat.Width * 0.45 && r.Height >= mat.Height * 0.65 &&
                     aspect >= 0.35 && aspect <= 1.25 &&
                     fillRatio >= 0.70 &&
                     area > maxArea)
@@ -417,14 +456,39 @@ public class CardRecognitionEngine
         using var inside = new Mat(source, new Rect(face.X + inset, face.Y + inset, face.Width - 2 * inset, face.Height - 2 * inset));
         Scalar center = Cv2.Mean(inside);
         Scalar border = Scalar.All(0);
+        int contrastingCorners = 0;
         foreach (var point in new[] { new Point(0, 0), new Point(source.Width - 2, 0), new Point(0, source.Height - 2), new Point(source.Width - 2, source.Height - 2) })
         {
             using var corner = new Mat(source, new Rect(point.X, point.Y, 2, 2));
             Scalar mean = Cv2.Mean(corner);
             border.Val0 += mean.Val0 / 4; border.Val1 += mean.Val1 / 4; border.Val2 += mean.Val2 / 4;
+            if (Math.Pow(center.Val0 - mean.Val0, 2) + Math.Pow(center.Val1 - mean.Val1, 2) + Math.Pow(center.Val2 - mean.Val2, 2) >= 900)
+                contrastingCorners++;
         }
-        // 빈 슬롯의 테두리만 카드 얼굴로 취급하지 않습니다.
-        return Math.Pow(center.Val0 - border.Val0, 2) + Math.Pow(center.Val1 - border.Val1, 2) + Math.Pow(center.Val2 - border.Val2, 2) >= 900;
+        // 화면 가장자리의 그림자/패널과 펠트 사이의 경계도 큰 사각 윤곽입니다.
+        // 한쪽 두 모서리만 다른 색인 영역은 카드 면으로 취급하지 않습니다.
+        return contrastingCorners >= 3 &&
+            Math.Pow(center.Val0 - border.Val0, 2) + Math.Pow(center.Val1 - border.Val1, 2) + Math.Pow(center.Val2 - border.Val2, 2) >= 900;
+    }
+
+    private static bool HasCardSurfaceColorEvidence(Mat cardMat)
+    {
+        using var hsv = new Mat();
+        Cv2.CvtColor(cardMat, hsv, ColorConversionCodes.BGR2HSV);
+        int insetX = Math.Max(1, cardMat.Width / 6), insetY = Math.Max(1, cardMat.Height / 6);
+        using var center = new Mat(hsv, new Rect(insetX, insetY, cardMat.Width - 2 * insetX, cardMat.Height - 2 * insetY));
+        int neutral = 0;
+        for (int y = 0; y < center.Height; y++)
+            for (int x = 0; x < center.Width; x++)
+            {
+                var pixel = center.At<Vec3b>(y, x);
+                if (pixel.Item1 <= 60 && pixel.Item2 >= 25) neutral++;
+            }
+        // 흰/회색 카드 또는 실제 덱 색이 내부 과반을 차지해야 합니다.
+        // 사각 카드 면이 검출된 경우에는 이 색 제한을 적용하지 않습니다.
+        return neutral > center.Width * center.Height * 0.55 ||
+            HasDominantSuitColor(center, Suit.Hearts) || HasDominantSuitColor(center, Suit.Diamonds) ||
+            HasDominantSuitColor(center, Suit.Clubs);
     }
 
     private static Mat CreateStandardForegroundBinary(Mat grayMat)
@@ -1279,6 +1343,20 @@ public class CardRecognitionEngine
                                     resized.CopyTo(roi);
 
                                     dict[r].Add(normMat);
+                                    if (r == Rank.Ten && sToRender == "10")
+                                    {
+                                        // 세로형 테이블의 좁은 10 글리프도 두 자리 전체로 비교합니다.
+                                        foreach (double widthScale in new[] { .60, .75, .90 })
+                                        {
+                                            int condensedWidth = Math.Max(2, (int)Math.Round(targetW * widthScale));
+                                            var condensed = new Mat(32, 32, MatType.CV_8UC1, Scalar.All(0));
+                                            using var condensedGlyph = new Mat();
+                                            Cv2.Resize(grayMat, condensedGlyph, new OpenCvSharp.Size(condensedWidth, targetH), interpolation: InterpolationFlags.Area);
+                                            using var condensedRoi = new Mat(condensed, new Rect((32 - condensedWidth) / 2, oy, condensedWidth, targetH));
+                                            condensedGlyph.CopyTo(condensedRoi);
+                                            dict[r].Add(condensed);
+                                        }
+                                    }
                                 }
                             }
                             catch { }

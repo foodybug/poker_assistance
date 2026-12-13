@@ -87,16 +87,15 @@ public static class GtoStrategyEngine
         if (sharedBoard) assumptions.Add("현재 최선의 5장은 보드 공통 패입니다. 내 홀카드만의 몬스터 핸드로 평가하지 않습니다.");
         var inactiveSeats = state.Opponents.Where(p => p.IsHero || p.IsActive == false || p.Action == PlayerActionType.Fold)
             .Select(p => p.SeatIndex).ToHashSet();
-        var streetHistory = state.ActionHistory.Where(h => h.Street == state.Street).OrderBy(h => h.ObservedAtUtc).ToArray();
         bool anyAllIn = state.LastOpponentAction == PlayerActionType.AllIn ||
             state.Opponents.Any(p => !p.IsHero && p.IsActive != false && p.Action == PlayerActionType.AllIn) ||
             // 올인은 다음 스트리트에도 유지됩니다. 표식이 사라져 Unknown이 되어도 폴드로 간주하지 않습니다.
-            state.ActionHistory.Any(h => h.Action == PlayerActionType.AllIn && !inactiveSeats.Contains(h.SeatIndex));
+            state.ActionHistory.Any(h => !h.IsHero && h.Action == PlayerActionType.AllIn && !inactiveSeats.Contains(h.SeatIndex));
         if (anyAllIn && opponents > 1)
             return Waiting("다자 올인은 각 상대의 누적 투입액과 사이드팟이 필요합니다. 현재 정보만으로 액션 EV를 비교하지 않습니다.", assumptions);
         bool fullStacks = state.HeroStack.HasValue && state.EffectiveStack.HasValue;
-        double? minimumIncrement = MinimumIncrement(state, streetHistory, call);
-        if (call > 0 && HasAmbiguousAggression(streetHistory))
+        double? minimumIncrement = BettingRules.MinimumRaiseIncrement(state);
+        if (call > 0 && BettingRules.HasAmbiguousAggression(state))
             assumptions.Add("같은 시각에 여러 베팅·레이즈를 관측하여 실제 행동 순서를 확정할 수 없습니다. 최소 레이즈가 미확정이므로 공격 후보를 생략했습니다.");
         if (!fullStacks) assumptions.Add("내 남은 스택 또는 유효 스택이 미확인되어 레이즈·올인 비교를 생략했습니다.");
         if (minimumIncrement == null) assumptions.Add(call > 0
@@ -131,6 +130,7 @@ public static class GtoStrategyEngine
                 double ratio = increment / (pot + call);
                 var orderedHistory = state.ActionHistory.GroupBy(h => h.ObservedAtUtc).Where(g => g.Count() == 1)
                     .Select(g => g.Single()).Where(h => h.Street <= state.Street && h.ObservedAtUtc <= state.ObservedAtUtc)
+                    .Where(h => !h.IsHero)
                     .DistinctBy(h => (h.SeatIndex, h.Street, h.Action, h.Amount)).ToArray();
                 int raises = orderedHistory.Count(h => h.Street == state.Street && h.Action is PlayerActionType.Raise or PlayerActionType.AllIn);
                 double pressure = state.LastOpponentAction switch
@@ -176,31 +176,6 @@ public static class GtoStrategyEngine
             Assumptions = assumptions.Distinct().ToArray(), IsActionable = true
         };
     }
-
-    private static double? MinimumIncrement(TableState state, IReadOnlyList<ActionObservation> history, double call)
-    {
-        if (call == 0) return state.BigBlind is > 0 && double.IsFinite(state.BigBlind.Value) ? state.BigBlind : null;
-        if (HasAmbiguousAggression(history)) return null;
-        var aggressive = history.Where(h => h.Action is PlayerActionType.Bet or PlayerActionType.Raise or PlayerActionType.AllIn &&
-            h.Amount is > 0 && double.IsFinite(h.Amount.Value)).ToArray();
-        if (aggressive.Length > 0)
-        {
-            var last = aggressive[^1];
-            if (state.LastOpponentAction == PlayerActionType.Raise && last.Action != PlayerActionType.Raise) return null;
-            if (state.OpponentBetAmount is > 0 && double.IsFinite(state.OpponentBetAmount.Value) &&
-                Math.Abs(state.OpponentBetAmount.Value - last.Amount!.Value) > 1e-8) return null;
-            if (last.Action == PlayerActionType.Bet) return last.Amount;
-            double prior = aggressive.Take(aggressive.Length - 1).Select(h => h.Amount!.Value).DefaultIfEmpty(0).Max();
-            if (prior > 0 && last.Amount > prior) return last.Amount - prior;
-        }
-        if (state.LastOpponentAction == PlayerActionType.Bet && state.OpponentBetAmount is > 0 &&
-            double.IsFinite(state.OpponentBetAmount.Value)) return state.OpponentBetAmount;
-        return null;
-    }
-
-    private static bool HasAmbiguousAggression(IEnumerable<ActionObservation> history) => history
-        .Where(h => h.Action is PlayerActionType.Bet or PlayerActionType.Raise or PlayerActionType.AllIn)
-        .GroupBy(h => h.ObservedAtUtc).Any(group => group.Count() > 1);
 
     private static StrategyAdvice Waiting(string reason, IEnumerable<string>? assumptions = null) =>
         new(ActionType.Wait, "확인 대기", "#718096", 0, 0, 0, reason, reason, "미확인")

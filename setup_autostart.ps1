@@ -1,59 +1,44 @@
-# ==============================================================================
-# Poker Assistant - 윈도우 시작 시 자동 실행 등록 스크립트
-# ==============================================================================
+# Poker Assistant - Windows 시작 프로그램 등록/해제
+param([switch]$Disable)
+$ErrorActionPreference = 'Stop'
 
-$ErrorActionPreference = "Stop"
+$scriptDir = $PSScriptRoot
+$registryPath = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
+$valueName = 'PokerAssistant'
+$startupFolder = [Environment]::GetFolderPath([Environment+SpecialFolder]::Startup)
+if ([string]::IsNullOrWhiteSpace($startupFolder)) { throw 'Windows 시작 폴더를 찾지 못했습니다.' }
+$shortcutPath = Join-Path $startupFolder 'PokerAssistant.lnk'
 
-$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
-$targetExe = Join-Path $scriptDir "PokerAssistant.exe"
-
-# If PokerAssistant.exe not in root, check bin/Release or publish
-if (-not (Test-Path $targetExe)) {
-    $altExe = Join-Path $scriptDir "bin\Release\net9.0-windows\win-x64\PokerAssistant.exe"
-    if (Test-Path $altExe) {
-        $targetExe = $altExe
-    } else {
-        $altExe = Join-Path $scriptDir "publish\PokerAssistant.exe"
-        if (Test-Path $altExe) {
-            $targetExe = $altExe
+if ($Disable) {
+    $failures = @()
+    try {
+        if (Test-Path -LiteralPath $registryPath) {
+            $runKey = Get-Item -LiteralPath $registryPath
+            if ($runKey.GetValueNames() -contains $valueName) {
+                Remove-ItemProperty -LiteralPath $registryPath -Name $valueName
+            }
         }
-    }
+    } catch { $failures += $_.Exception.Message }
+    try {
+        if (Test-Path -LiteralPath $shortcutPath) { Remove-Item -LiteralPath $shortcutPath -Force }
+    } catch { $failures += $_.Exception.Message }
+    if ($failures.Count -gt 0) { throw ('자동 실행을 완전히 해제하지 못했습니다: ' + ($failures -join '; ')) }
+    Write-Host '[OK] 레지스트리와 이전 시작 폴더 바로가기의 자동 실행 등록을 해제했습니다.' -ForegroundColor Green
+    exit 0
 }
 
-Write-Host "Target Executable: $targetExe" -ForegroundColor Cyan
-
-if (-not (Test-Path $targetExe)) {
-    Write-Error "PokerAssistant.exe 파일을 찾을 수 없습니다. 빌드가 완료되었는지 확인해주세요."
-    exit 1
+$targetExe = $null
+foreach ($relative in @('PokerAssistant.exe', 'bin\Debug\net9.0-windows\PokerAssistant.exe',
+    'bin\Release\net9.0-windows\win-x64\PokerAssistant.exe', 'publish\win-x64\PokerAssistant.exe',
+    'publish\PokerAssistant.exe')) {
+    $candidate = Join-Path $scriptDir $relative
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) { $targetExe = [IO.Path]::GetFullPath($candidate); break }
 }
+if ($null -eq $targetExe) { throw 'PokerAssistant.exe를 찾지 못했습니다. 먼저 프로젝트를 빌드하세요.' }
 
-# 1. Register in HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run
-$registryPath = "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
-$valueName = "PokerAssistant"
-$commandValue = "`"$targetExe`""
-
-try {
-    Set-ItemProperty -Path $registryPath -Name $valueName -Value $commandValue -Type String
-    Write-Host "[OK] 레지스트리 시작 프로그램 등록 완료: $registryPath\$valueName -> $commandValue" -ForegroundColor Green
-} catch {
-    Write-Warning "레지스트리 등록 실패: $_"
-}
-
-# 2. Also place a Shortcut in Windows Startup folder (shell:startup)
-try {
-    $startupFolder = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::Startup)
-    $shortcutPath = Join-Path $startupFolder "PokerAssistant.lnk"
-    
-    $wshShell = New-Object -ComObject WScript.Shell
-    $shortcut = $wshShell.CreateShortcut($shortcutPath)
-    $shortcut.TargetPath = $targetExe
-    $shortcut.WorkingDirectory = $scriptDir
-    $shortcut.Description = "Poker AI Realtime Advisor HUD"
-    $shortcut.Save()
-
-    Write-Host "[OK] 시작프로그램 폴더 바로가기 생성 완료: $shortcutPath" -ForegroundColor Green
-} catch {
-    Write-Warning "시작프로그램 바로가기 생성 실패: $_"
-}
-
-Write-Host "`n컴퓨터 부팅 시 포커 어시스턴트가 자동으로 실행되도록 설정되었습니다!" -ForegroundColor Yellow
+# 앱의 WindowsStartupService와 동일하게 HKCU Run 한 곳만 등록합니다.
+# 이전 버전의 바로가기를 제거하지 못하면 중복 실행을 추가하지 않습니다.
+if (Test-Path -LiteralPath $shortcutPath) { Remove-Item -LiteralPath $shortcutPath -Force }
+if (!(Test-Path -LiteralPath $registryPath)) { New-Item -Path $registryPath -Force | Out-Null }
+New-ItemProperty -LiteralPath $registryPath -Name $valueName -Value ('"' + $targetExe + '"') -PropertyType String -Force | Out-Null
+Write-Host "[OK] 자동 실행 등록 완료: $targetExe" -ForegroundColor Green

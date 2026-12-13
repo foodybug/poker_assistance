@@ -14,6 +14,7 @@
 
         <!-- Top Header & Instructions -->
         <Border Grid.Row="0" Background="#1E293B" CornerRadius="8" Padding="16" Margin="0,0,0,12">
+            <StackPanel>
             <DockPanel>
                 <StackPanel DockPanel.Dock="Left">
                     <TextBlock Text="🎯 포커 테이블 영역 캘리브레이션" FontSize="18" FontWeight="Bold" Foreground="#38BDF8"/>
@@ -26,6 +27,8 @@
                     <Button Content="윈조이 기본값" Background="#7C3AED" Foreground="White" Padding="12,6" Margin="4,0" BorderThickness="0" Cursor="Hand" Click="WinjoyPreset_Click"/>
                 </StackPanel>
             </DockPanel>
+            <TextBlock x:Name="CaptureStatusText" Text="대상 화면을 확인하고 있습니다." TextWrapping="Wrap" FontSize="11" Foreground="#FBBF24" Margin="0,8,0,0"/>
+            </StackPanel>
         </Border>
 
         <!-- Main Body: Left Preview, Right Sliders & Crop Previews -->

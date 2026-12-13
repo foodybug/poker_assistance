@@ -236,11 +236,22 @@ public static class PlayRecordingTests
                 oppositeClicks.Journal.Load()[0].Confirmation == PlayConfirmation.Rejected, "서로 다른 행동 클릭이 겹치면 추측 학습하지 않음");
 
             var mutable = NewService("snapshot");
-            var mutableCards = hero.ToList(); before = State() with { HeroCards = mutableCards };
+            var mutableCards = hero.ToList();
+            var mutablePlayers = new List<PlayerObservation> { new() { SeatIndex = 2, Name = "플레이어 2", Position = Position.BTN } };
+            var mutablePlayerHistory = new List<ActionObservation>
+            {
+                new(2, PlayerActionType.Check, 0, GameStreet.Flop, now) { Position = Position.BTN, PlayerName = "플레이어 2" }
+            };
+            before = State() with { HeroCards = mutableCards, Players = mutablePlayers, PlayerActionHistory = mutablePlayerHistory };
             mutable.Service.Observe(before, target);
             var immutableBefore = mutable.Service.CaptureHumanAction(target, PlayerActionType.Call, null, now);
             mutableCards.Clear();
+            mutablePlayers.Clear();
+            mutablePlayerHistory.Clear();
             Check(immutableBefore?.Before.HeroCards.Count == 2, "기록 전 호출자 리스트 변경이 클릭 전 snapshot을 변조하지 않음");
+            Check(immutableBefore?.Before.Players.Count == 1 && immutableBefore.Before.PlayerActionHistory.Count == 1 &&
+                immutableBefore.Before.PlayerActionHistory[0].Position == Position.BTN,
+                "플레이어와 포지션별 행동 이력도 클릭 전 snapshot으로 보존");
 
             var delayed = NewService("delayed-hook");
             before = State(); delayed.Service.Observe(before, target);

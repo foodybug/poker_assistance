@@ -60,6 +60,7 @@ public sealed class DecisionFeatures
             vector.Add(state.HeroCommittedBet.HasValue ? 1 : 0);
             var history = state.ActionHistory.Where(h => h.ObservedAtUtc <= state.ObservedAtUtc && h.Street <= state.Street)
                 .GroupBy(h => h.ObservedAtUtc).Where(g => g.Count() == 1).Select(g => g.Single())
+                .Where(h => !h.IsHero)
                 .DistinctBy(h => (h.SeatIndex, h.Street, h.Action, h.Amount)).ToArray();
             vector.Add(Math.Min(8, history.Count(h => h.Street == state.Street && h.Action is PlayerActionType.Bet or PlayerActionType.Raise or PlayerActionType.AllIn)) / 8.0);
             vector.Add(Math.Min(8, history.Where(h => h.Street < state.Street && h.Action is PlayerActionType.Raise or PlayerActionType.AllIn)
@@ -114,7 +115,7 @@ public sealed class DecisionFeatures
         { reason = "공통 유효 한도를 확인하지 못했거나 추가 투입액이 한도를 초과합니다."; return false; }
         if (action == PlayerActionType.Bet && call > 0 || action == PlayerActionType.Raise && call == 0)
         { reason = "현재 콜 금액과 베팅/레이즈 행동이 일치하지 않습니다."; return false; }
-        var minimum = MinimumIncrement(state);
+        var minimum = BettingRules.MinimumRaiseIncrement(state);
         if (!minimum.HasValue) { reason = "최소 베팅/레이즈 증액이 미확인입니다."; return false; }
         double increment = amount.Value - call;
         bool shortAllIn = action == PlayerActionType.AllIn && amount.Value > call && Near(amount.Value, stack);
@@ -168,30 +169,11 @@ public sealed class DecisionFeatures
         return errors.Count == 0;
     }
 
-    private static double? MinimumIncrement(TableState state)
-    {
-        if (state.CallAmount == 0) return state.BigBlind;
-        var history = state.ActionHistory.Where(h => h.Street == state.Street && h.ObservedAtUtc <= state.ObservedAtUtc &&
-            h.Action is PlayerActionType.Bet or PlayerActionType.Raise or PlayerActionType.AllIn).OrderBy(h => h.ObservedAtUtc).ToArray();
-        if (history.GroupBy(h => h.ObservedAtUtc).Any(g => g.Count() > 1)) return null;
-        var aggressive = history.Where(h => h.Amount is > 0 && double.IsFinite(h.Amount.Value)).ToArray();
-        if (aggressive.Length > 0)
-        {
-            var last = aggressive[^1];
-            if (state.LastOpponentAction == PlayerActionType.Raise && last.Action != PlayerActionType.Raise) return null;
-            if (state.OpponentBetAmount is > 0 && !Near(state.OpponentBetAmount.Value, last.Amount!.Value)) return null;
-            if (last.Action == PlayerActionType.Bet) return last.Amount;
-            double prior = aggressive.Take(aggressive.Length - 1).Select(h => h.Amount!.Value).DefaultIfEmpty(0).Max();
-            if (prior > 0 && last.Amount > prior) return last.Amount - prior;
-        }
-        return state.LastOpponentAction == PlayerActionType.Bet && state.OpponentBetAmount is > 0 ? state.OpponentBetAmount : null;
-    }
-
     private static bool HasActiveAllIn(TableState state)
     {
         var excluded = state.Opponents.Where(o => o.IsHero || o.IsActive == false || o.Action == PlayerActionType.Fold).Select(o => o.SeatIndex).ToHashSet();
         return state.LastOpponentAction == PlayerActionType.AllIn || state.Opponents.Any(o => !excluded.Contains(o.SeatIndex) && o.Action == PlayerActionType.AllIn) ||
-            state.ActionHistory.Any(h => h.Action == PlayerActionType.AllIn && h.ObservedAtUtc <= state.ObservedAtUtc && !excluded.Contains(h.SeatIndex));
+            state.ActionHistory.Any(h => !h.IsHero && h.Action == PlayerActionType.AllIn && h.ObservedAtUtc <= state.ObservedAtUtc && !excluded.Contains(h.SeatIndex));
     }
 
     private static double LogRatio(double numerator, double denominator)

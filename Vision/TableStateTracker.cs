@@ -16,11 +16,12 @@ public sealed class TableStateTracker
     private readonly Func<DateTime> _utcNow;
     private readonly Queue<TableState> _samples = new();
     private readonly List<ActionObservation> _history = new();
-    private readonly Dictionary<int, string> _lastActionBySeat = new();
+    private readonly Dictionary<(bool IsHero, int SeatIndex), string> _lastActionBySeat = new();
     private readonly Dictionary<int, bool> _activeBySeat = new();
     private TableState? _accepted;
     private ActionObservation? _lastUnambiguousAction;
     private Position? _handPosition;
+    private readonly PlayerStateTracker _playerTracker;
 
     public TableStateTracker(int requiredAgreement = 2, int windowSize = 3,
         TimeSpan? maximumAge = null, Func<DateTime>? utcNow = null)
@@ -32,9 +33,27 @@ public sealed class TableStateTracker
         _maximumAge = maximumAge ?? TimeSpan.FromSeconds(5);
         if (_maximumAge <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(maximumAge));
         _utcNow = utcNow ?? (() => DateTime.UtcNow);
+        _playerTracker = new(requiredAgreement, windowSize, _maximumAge, _utcNow);
     }
 
     public TableState Update(TableState observation)
+    {
+        ArgumentNullException.ThrowIfNull(observation);
+        lock (_gate)
+        {
+            var players = _playerTracker.Update(observation);
+            var strict = UpdateCards(observation);
+            return strict with
+            {
+                Players = players.Players.ToArray(), PlayerActionHistory = players.PlayerActionHistory.ToArray(),
+                DealerSeatIndex = players.DealerSeatIndex, PlayerHandVersion = players.PlayerHandVersion,
+                PlayersConfirmed = players.PlayersConfirmed, PlayerPositionsConfirmed = players.PlayerPositionsConfirmed,
+                PlayerTrackingStatus = players.PlayerTrackingStatus
+            };
+        }
+    }
+
+    private TableState UpdateCards(TableState observation)
     {
         ArgumentNullException.ThrowIfNull(observation);
         lock (_gate)
@@ -43,7 +62,8 @@ public sealed class TableStateTracker
             observation = observation with
             {
                 HeroCards = observation.HeroCards.ToArray(), BoardCards = observation.BoardCards.ToArray(),
-                Opponents = observation.Opponents.ToArray(), Warnings = observation.Warnings.ToArray()
+                Opponents = observation.Opponents.ToArray(), Warnings = observation.Warnings.ToArray(),
+                Players = observation.Players.ToArray()
             };
             if (now - observation.ObservedAtUtc > _maximumAge || observation.ObservedAtUtc - now > TimeSpan.FromSeconds(1))
             {
@@ -120,6 +140,12 @@ public sealed class TableStateTracker
                 CallAmount = AgreeAmount(observation.CallAmount, contextSamples.Select(s => s.CallAmount)),
                 HeroStack = AgreeAmount(observation.HeroStack, contextSamples.Select(s => s.HeroStack), false),
                 HeroCommittedBet = AgreeAmount(observation.HeroCommittedBet, contextSamples.Select(s => s.HeroCommittedBet)),
+                HeroAction = double.IsFinite(observation.HeroActionConfidence) && observation.HeroActionConfidence >= 0.65
+                    ? AgreeValue<PlayerActionType>(observation.HeroAction,
+                    contextSamples.Where(s => s.HeroSeatIndex == observation.HeroSeatIndex &&
+                        double.IsFinite(s.HeroActionConfidence) && s.HeroActionConfidence >= 0.65)
+                        .Select(s => (PlayerActionType?)s.HeroAction)) ?? PlayerActionType.Unknown
+                    : PlayerActionType.Unknown,
                 EffectiveStack = AgreeAmount(observation.EffectiveStack, contextSamples.Select(s => s.EffectiveStack), false),
                 BigBlind = AgreeAmount(observation.BigBlind, contextSamples.Select(s => s.BigBlind), false),
                 HeroPosition = AgreeValue(observation.HeroPosition, contextSamples.Select(s => s.HeroPosition)),
@@ -151,28 +177,45 @@ public sealed class TableStateTracker
             stable = stable with { OpponentCount = observedCount, EffectiveStack = effectiveStack, Warnings = warnings.Distinct().ToArray() };
 
             var changed = new List<ActionObservation>();
+            var changedAll = new List<ActionObservation>();
+            if (stable.HeroAction != PlayerActionType.Unknown)
+            {
+                string heroKey = $"{stable.HeroAction}|{stable.HeroCommittedBet?.ToString("R", System.Globalization.CultureInfo.InvariantCulture)}";
+                var heroSeat = (true, stable.HeroSeatIndex);
+                if (!_lastActionBySeat.TryGetValue(heroSeat, out string? previousHero) || previousHero != heroKey)
+                {
+                    _lastActionBySeat[heroSeat] = heroKey;
+                    var heroAction = new ActionObservation(stable.HeroSeatIndex, stable.HeroAction, stable.HeroCommittedBet,
+                        stable.Street, observation.ObservedAtUtc) { IsHero = true };
+                    _history.Add(heroAction);
+                    changedAll.Add(heroAction);
+                }
+            }
+            else if (contextSamples.Count(s => s.HeroAction == PlayerActionType.Unknown) >= _requiredAgreement)
+                _lastActionBySeat.Remove((true, stable.HeroSeatIndex));
             foreach (var opponent in opponents.OrderBy(s => s.SeatIndex))
             {
                 if (opponent.Action is PlayerActionType.Fold or PlayerActionType.AllIn &&
-                    _history.Any(a => a.SeatIndex == opponent.SeatIndex && a.Action == opponent.Action)) continue;
+                    _history.Any(a => !a.IsHero && a.SeatIndex == opponent.SeatIndex && a.Action == opponent.Action)) continue;
                 if (opponent.Action == PlayerActionType.Unknown)
                 {
                     int unknownCount = contextSamples.Count(s => s.Opponents.Any(p => p.SeatIndex == opponent.SeatIndex && p.Action == PlayerActionType.Unknown));
-                    if (unknownCount >= _requiredAgreement) _lastActionBySeat.Remove(opponent.SeatIndex);
+                    if (unknownCount >= _requiredAgreement) _lastActionBySeat.Remove((false, opponent.SeatIndex));
                     continue;
                 }
                 string actionKey = $"{opponent.Action}|{opponent.BetAmount?.ToString("R", System.Globalization.CultureInfo.InvariantCulture)}";
-                if (_lastActionBySeat.TryGetValue(opponent.SeatIndex, out string? last) && last == actionKey) continue;
-                _lastActionBySeat[opponent.SeatIndex] = actionKey;
+                if (_lastActionBySeat.TryGetValue((false, opponent.SeatIndex), out string? last) && last == actionKey) continue;
+                _lastActionBySeat[(false, opponent.SeatIndex)] = actionKey;
                 var action = new ActionObservation(opponent.SeatIndex, opponent.Action, opponent.BetAmount,
                     stable.Street, observation.ObservedAtUtc);
                 _history.Add(action);
                 changed.Add(action);
+                changedAll.Add(action);
             }
             if (_history.Count > 256) _history.RemoveRange(0, _history.Count - 256);
             // 여러 좌석의 표식이 동시에 바뀐 화면에서는 가장 나중 행동한 사람을 추측하지 않습니다.
-            if (changed.Count == 1) _lastUnambiguousAction = changed[0];
-            else if (changed.Count > 1 || _lastUnambiguousAction?.Street != stable.Street) _lastUnambiguousAction = null;
+            if (changedAll.Count == 1 && changed.Count == 1) _lastUnambiguousAction = changed[0];
+            else if (changedAll.Count > 0 || _lastUnambiguousAction?.Street != stable.Street) _lastUnambiguousAction = null;
             var latest = _lastUnambiguousAction;
             stable = stable with
             {
@@ -188,22 +231,39 @@ public sealed class TableStateTracker
 
     private IReadOnlyList<PlayerObservation> StabilizeOpponents(TableState current, TableState[] samples, List<string> warnings)
     {
-        if (current.ContextConfidence < 0.5) return Array.Empty<PlayerObservation>();
+        if (!double.IsFinite(current.ContextConfidence) || current.ContextConfidence is < .5 or > 1)
+            return Array.Empty<PlayerObservation>();
         var result = new List<PlayerObservation>();
         foreach (var seat in current.Opponents.Where(s => !s.IsHero))
         {
-            var reads = samples.SelectMany(s => s.Opponents.Where(p => p.SeatIndex == seat.SeatIndex && p.Confidence >= 0.65)).ToArray();
-            var action = seat.Action != PlayerActionType.Unknown &&
-                reads.Count(p => p.Action == seat.Action) >= _requiredAgreement ? seat.Action : PlayerActionType.Unknown;
-            bool? active = AgreeValue(seat.IsActive, reads.Select(p => p.IsActive));
-            bool alreadyAllIn = _history.Any(a => a.SeatIndex == seat.SeatIndex && a.Action == PlayerActionType.AllIn);
-            if (alreadyAllIn)
+            var reads = samples.SelectMany(s => s.Opponents.Where(p => p.SeatIndex == seat.SeatIndex && !p.IsHero)).ToArray();
+            var action = seat.Action != PlayerActionType.Unknown && Enum.IsDefined(seat.Action) && TrustedSeatField(seat.ActionConfidence, seat) &&
+                reads.Count(p => TrustedSeatField(p.ActionConfidence, p) && p.Action == seat.Action) >= _requiredAgreement
+                ? seat.Action : PlayerActionType.Unknown;
+            bool? active = TrustedSeatField(seat.ActiveConfidence, seat)
+                ? AgreeValue(seat.IsActive, reads.Where(p => TrustedSeatField(p.ActiveConfidence, p)).Select(p => p.IsActive)) : null;
+            bool? seated = TrustedSeatField(seat.SeatingConfidence, seat)
+                ? AgreeValue(seat.IsSeated, reads.Where(p => TrustedSeatField(p.SeatingConfidence, p)).Select(p => p.IsSeated)) : null;
+            double? bet = TrustedSeatField(seat.BetConfidence, seat)
+                ? AgreeAmount(seat.BetAmount, reads.Where(p => TrustedSeatField(p.BetConfidence, p)).Select(p => p.BetAmount)) : null;
+            double? stack = TrustedSeatField(seat.StackConfidence, seat)
+                ? AgreeAmount(seat.Stack, reads.Where(p => TrustedSeatField(p.StackConfidence, p)).Select(p => p.Stack)) : null;
+            bool alreadyAllIn = _history.Any(a => !a.IsHero && a.SeatIndex == seat.SeatIndex && a.Action == PlayerActionType.AllIn);
+            bool alreadyFolded = _history.Any(a => !a.IsHero && a.SeatIndex == seat.SeatIndex && a.Action == PlayerActionType.Fold);
+            if (seated == false)
+            {
+                action = PlayerActionType.Unknown;
+                active = false;
+                bet = null;
+                _activeBySeat[seat.SeatIndex] = false;
+            }
+            else if (alreadyAllIn)
             {
                 action = PlayerActionType.AllIn;
                 active = true;
                 _activeBySeat[seat.SeatIndex] = true;
             }
-            else if (_activeBySeat.TryGetValue(seat.SeatIndex, out bool knownActive) && !knownActive)
+            else if (alreadyFolded)
             {
                 if (action is not (PlayerActionType.Unknown or PlayerActionType.Fold))
                     warnings.Add($"좌석 {seat.SeatIndex}는 이번 핸드에서 이미 폴드하여 이후 액션 표식을 무시했습니다.");
@@ -215,18 +275,28 @@ public sealed class TableStateTracker
                 active = false;
                 _activeBySeat[seat.SeatIndex] = false;
             }
-            else if (action != PlayerActionType.Unknown && active == true) _activeBySeat[seat.SeatIndex] = true;
+            else if (active.HasValue) _activeBySeat[seat.SeatIndex] = active.Value;
             else if (_activeBySeat.TryGetValue(seat.SeatIndex, out bool previousActive)) active = previousActive;
             result.Add(seat with
             {
                 Action = action,
-                BetAmount = AgreeAmount(seat.BetAmount, reads.Select(p => p.BetAmount)),
-                Stack = AgreeAmount(seat.Stack, reads.Select(p => p.Stack)),
+                BetAmount = bet,
+                Stack = stack,
+                ActionConfidence = action == PlayerActionType.Unknown ? 0 : seat.ActionConfidence ?? seat.Confidence,
+                BetConfidence = bet.HasValue ? seat.BetConfidence ?? seat.Confidence : 0,
+                StackConfidence = stack.HasValue ? seat.StackConfidence ?? seat.Confidence : 0,
+                IsSeated = seated,
                 IsActive = active,
                 Confidence = reads.Length >= _requiredAgreement ? reads.Average(p => p.Confidence) : 0
             });
         }
         return result;
+    }
+
+    private static bool TrustedSeatField(double? fieldConfidence, PlayerObservation seat)
+    {
+        double confidence = fieldConfidence ?? seat.Confidence;
+        return double.IsFinite(confidence) && confidence is >= .65 and <= 1;
     }
 
     private double? AgreeAmount(double? current, IEnumerable<double?> values, bool allowZero = true)
@@ -279,7 +349,7 @@ public sealed class TableStateTracker
 
     public void Reset()
     {
-        lock (_gate) ResetInternal();
+        lock (_gate) { ResetInternal(); _playerTracker.Reset(); }
     }
 
     private void ResetInternal()

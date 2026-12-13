@@ -177,6 +177,14 @@ public sealed class AgentAuditTrail
         HeroCards = state.HeroCards?.ToArray() ?? Array.Empty<Card>(), BoardCards = state.BoardCards?.ToArray() ?? Array.Empty<Card>(),
         Opponents = state.Opponents?.Where(p => p != null).Select(p => p with { BetAmount = Finite(p.BetAmount), Stack = Finite(p.Stack), Confidence = Confidence(p.Confidence) }).ToArray() ?? Array.Empty<PlayerObservation>(),
         ActionHistory = state.ActionHistory?.Where(h => h != null).Select(h => h with { Amount = Finite(h.Amount) }).ToArray() ?? Array.Empty<ActionObservation>(),
+        Players = state.Players?.Where(p => p != null).Select(p => p with
+        {
+            BetAmount = Finite(p.BetAmount), Stack = Finite(p.Stack), Confidence = Confidence(p.Confidence),
+            ActionConfidence = Finite(p.ActionConfidence), ActiveConfidence = Finite(p.ActiveConfidence),
+            BetConfidence = Finite(p.BetConfidence), StackConfidence = Finite(p.StackConfidence),
+            SeatingConfidence = Finite(p.SeatingConfidence), DealerConfidence = Finite(p.DealerConfidence), NameConfidence = Finite(p.NameConfidence)
+        }).ToArray() ?? Array.Empty<PlayerObservation>(),
+        PlayerActionHistory = state.PlayerActionHistory?.Where(h => h != null).Select(h => h with { Amount = Finite(h.Amount) }).ToArray() ?? Array.Empty<ActionObservation>(),
         Warnings = state.Warnings?.ToArray() ?? Array.Empty<string>(), PotSize = Finite(state.PotSize), CallAmount = Finite(state.CallAmount), HeroStack = Finite(state.HeroStack),
         HeroCommittedBet = Finite(state.HeroCommittedBet), EffectiveStack = Finite(state.EffectiveStack), BigBlind = Finite(state.BigBlind),
         OpponentBetAmount = Finite(state.OpponentBetAmount), CardConfidence = Confidence(state.CardConfidence), ContextConfidence = Confidence(state.ContextConfidence), HeroActionConfidence = Confidence(state.HeroActionConfidence)

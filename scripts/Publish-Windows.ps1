@@ -20,7 +20,8 @@ foreach ($file in Get-ChildItem -LiteralPath $buildDirectory -File -Recurse) {
     # Korean resources and neutral English resources are retained.
     if ($relative -match '^(cs|de|es|fr|it|ja|pl|pt-BR|ru|tr|zh-Hans|zh-Hant)[\\/]') { continue }
     if ($file.Name -match '^(AuditVerification|ImitationVerification)\.' -or $file.Name -match '^controls-.*\.json$') { continue }
-    if ($file.Extension -notin '.dll','.exe','.json','.config','.dat','.bin','.txt','.zip','.traineddata') { continue }
+    $regressionImage = $relative -match '^Assets[\\/]TestImages[\\/]wpl-(folded-hero|river-board|current-pot|flop-board|pot-5bb|footer-check-bet|dealer-marker|empty-seat|card-back|player-fold|player-fold-top|player-raise|player-bet|bet-14bb)\.png$'
+    if (!$regressionImage -and $file.Extension -notin '.dll','.exe','.json','.config','.dat','.bin','.txt','.zip','.traineddata') { continue }
     $destination = Join-Path $stage $relative
     New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
     Copy-Item -LiteralPath $file.FullName -Destination $destination

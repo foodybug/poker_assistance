@@ -26,6 +26,11 @@ public class SeatRegionConfig
     public OcrRegionConfig ActionRegion { get; set; } = new();
     public OcrRegionConfig BetRegion { get; set; } = new();
     public OcrRegionConfig StackRegion { get; set; } = new();
+    public OcrRegionConfig NameRegion { get; set; } = new();
+    public OcrRegionConfig AlternateNameRegion { get; set; } = new();
+    public OcrRegionConfig AlternateStackRegion { get; set; } = new();
+    public OcrRegionConfig PresenceRegion { get; set; } = new();
+    public OcrRegionConfig CardsRegion { get; set; } = new();
 }
 
 public class GameProfile
@@ -51,6 +56,7 @@ public class GameProfile
     public bool SeatOrderClockwise { get; set; } = true;
     public bool AmountsDisplayedInBigBlinds { get; set; }
     public bool ActionButtonsOcrEnabled { get; set; } = true;
+    public bool VisualDealerDetectionEnabled { get; set; }
 
     // Turn Detection sensitivity
     public float TurnSaturationThreshold { get; set; } = 0.25f;
@@ -59,16 +65,21 @@ public class GameProfile
 
 public class ProfileManager
 {
-    private static readonly string ConfigPath = Path.Combine(
+    private static readonly string DefaultConfigPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
         "PokerAssistant",
         "profiles.json"
     );
 
+    private readonly string _configPath;
+    public string ConfigurationPath => _configPath;
+    public string LastError { get; private set; } = "";
+
     public GameProfile CurrentProfile { get; set; }
 
-    public ProfileManager()
+    public ProfileManager(string? configPath = null)
     {
+        _configPath = Path.GetFullPath(configPath ?? DefaultConfigPath);
         CurrentProfile = GetWinjoyPreset(); // Default to Winjoy / WPL
     }
 
@@ -120,32 +131,108 @@ public class ProfileManager
         };
     }
 
-    public void SaveProfile()
+    public bool SaveProfile()
     {
+        LastError = "";
+        string temporary = _configPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            string? dir = Path.GetDirectoryName(ConfigPath);
+            ValidateProfile(CurrentProfile);
+            string? dir = Path.GetDirectoryName(_configPath);
             if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
             {
                 Directory.CreateDirectory(dir);
             }
             string json = JsonSerializer.Serialize(CurrentProfile, new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(ConfigPath, json);
+            // 완성된 파일만 교체하여 쓰기 실패 시 기존 보정 파일을 보존합니다.
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                using (var writer = new StreamWriter(stream, new System.Text.UTF8Encoding(false), leaveOpen: true))
+                {
+                    writer.Write(json);
+                    writer.Flush();
+                }
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(temporary, _configPath, overwrite: true);
+            return true;
         }
-        catch { }
+        catch (Exception ex)
+        {
+            LastError = $"보정 설정을 저장하지 못했습니다: {ex.Message}";
+            return false;
+        }
+        finally
+        {
+            try { if (File.Exists(temporary)) File.Delete(temporary); }
+            catch { /* 원래 저장 실패 사유를 유지합니다. */ }
+        }
     }
 
-    public void LoadProfile()
+    public bool LoadProfile()
     {
+        LastError = "";
         try
         {
-            if (File.Exists(ConfigPath))
-            {
-                string json = File.ReadAllText(ConfigPath);
-                var loaded = JsonSerializer.Deserialize<GameProfile>(json);
-                if (loaded != null) CurrentProfile = loaded;
-            }
+            if (!File.Exists(_configPath)) return true;
+            string json = File.ReadAllText(_configPath);
+            var loaded = JsonSerializer.Deserialize<GameProfile>(json)
+                ?? throw new InvalidDataException("프로필 내용이 비어 있습니다.");
+            ValidateProfile(loaded);
+            CurrentProfile = loaded;
+            return true;
         }
-        catch { }
+        catch (Exception ex)
+        {
+            LastError = $"보정 설정을 불러오지 못했습니다. 현재 프로필을 유지합니다: {ex.Message}";
+            return false;
+        }
+    }
+
+    public static bool IsValidRegion(RectF? bounds) => bounds != null &&
+        float.IsFinite(bounds.X) && float.IsFinite(bounds.Y) && float.IsFinite(bounds.Width) && float.IsFinite(bounds.Height) &&
+        bounds.X >= 0 && bounds.Y >= 0 && bounds.Width > 0 && bounds.Height > 0 &&
+        bounds.X + bounds.Width <= 1.000001f && bounds.Y + bounds.Height <= 1.000001f;
+
+    private static void ValidateProfile(GameProfile profile)
+    {
+        if (profile == null || string.IsNullOrWhiteSpace(profile.Name) || profile.TargetWindowKeyword == null)
+            throw new InvalidDataException("프로필 이름 또는 대상 창 설정이 올바르지 않습니다.");
+        if (new[] { profile.HeroCardsRegion, profile.BoardCardsRegion, profile.TimerGaugeRegion, profile.ActionButtonsRegion, profile.PotRegion }
+            .Any(bounds => !IsValidRegion(bounds)))
+            throw new InvalidDataException("카드·보드·타이머·액션·팟 영역은 게임 창 안의 유효한 사각형이어야 합니다.");
+        ValidateOcrRegion(profile.CallAmountRegion);
+        ValidateOcrRegion(profile.HeroStackRegion);
+        ValidateOcrRegion(profile.PositionRegion);
+        ValidateOcrRegion(profile.OpponentCountRegion);
+        ValidateOcrRegion(profile.BigBlindRegion);
+        if (profile.SeatRegions == null || profile.SeatRegions.Any(seat => seat == null))
+            throw new InvalidDataException("좌석 설정이 손상되었습니다.");
+        if (profile.SeatRegions.Any(seat => seat.SeatIndex is < 0 or > 9) ||
+            profile.SeatRegions.GroupBy(seat => seat.SeatIndex).Any(group => group.Count() > 1) ||
+            profile.SeatRegions.Count(seat => seat.IsHero) > 1)
+            throw new InvalidDataException("좌석 번호 또는 내 좌석 설정이 중복되거나 올바르지 않습니다.");
+        foreach (var seat in profile.SeatRegions)
+        {
+            ValidateOcrRegion(seat.DealerRegion);
+            ValidateOcrRegion(seat.ActionRegion);
+            ValidateOcrRegion(seat.BetRegion);
+            ValidateOcrRegion(seat.StackRegion);
+            ValidateOcrRegion(seat.NameRegion);
+            ValidateOcrRegion(seat.AlternateNameRegion);
+            ValidateOcrRegion(seat.AlternateStackRegion);
+            ValidateOcrRegion(seat.PresenceRegion);
+            ValidateOcrRegion(seat.CardsRegion);
+        }
+        if (!float.IsFinite(profile.TurnSaturationThreshold) || profile.TurnSaturationThreshold is < 0 or > 1 ||
+            !float.IsFinite(profile.TurnBrightnessChangeThreshold) || profile.TurnBrightnessChangeThreshold is < 0 or > 1)
+            throw new InvalidDataException("턴 감지 기준은 0에서 1 사이여야 합니다.");
+    }
+
+    private static void ValidateOcrRegion(OcrRegionConfig? region)
+    {
+        if (region == null || region.Bounds == null || !double.IsFinite(region.MinimumConfidence) || region.MinimumConfidence is < 0 or > 1 ||
+            region.Enabled && !IsValidRegion(region.Bounds))
+            throw new InvalidDataException("OCR 영역 또는 신뢰도 설정이 올바르지 않습니다. 해당 영역을 다시 보정하세요.");
     }
 }

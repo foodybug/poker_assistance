@@ -15,17 +15,18 @@ public record SimulationResult(double WinRate, double TieRate, double LossRate, 
 public static class MonteCarloSimulator
 {
     public static SimulationResult Run(IReadOnlyList<Card> heroCards, IReadOnlyList<Card> boardCards,
-        int opponentCount = 1, int simulations = 5000, int? seed = null) =>
+        int opponentCount = 1, int simulations = 5000, int? seed = null, CancellationToken cancellationToken = default) =>
         RunInternal(new TableState { HeroCards = heroCards, BoardCards = boardCards, OpponentCount = opponentCount },
-            simulations, seed, null, false);
+            simulations, seed, null, false, cancellationToken);
 
     public static SimulationResult Run(TableState state, int simulations = 5000, int? seed = null,
-        IReadOnlyList<OpponentRange>? opponentRanges = null) =>
-        RunInternal(state, simulations, seed, opponentRanges, true);
+        IReadOnlyList<OpponentRange>? opponentRanges = null, CancellationToken cancellationToken = default) =>
+        RunInternal(state, simulations, seed, opponentRanges, true, cancellationToken);
 
     private static SimulationResult RunInternal(TableState state, int simulations, int? seed,
-        IReadOnlyList<OpponentRange>? suppliedRanges, bool estimateRanges)
+        IReadOnlyList<OpponentRange>? suppliedRanges, bool estimateRanges, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (state == null || state.HeroCards == null || state.BoardCards == null)
             return Invalid("카드 상태가 없습니다.");
         var errors = state.Validate(false).ToList();
@@ -65,7 +66,7 @@ public static class MonteCarloSimulator
         int actualSeed = seed ?? Random.Shared.Next();
         int workers = Math.Min(Math.Max(1, Environment.ProcessorCount), simulations);
         object sync = new();
-        Parallel.For(0, workers, worker =>
+        Parallel.For(0, workers, new ParallelOptions { CancellationToken = cancellationToken }, worker =>
         {
             int localWins = 0, localTies = 0, localLosses = 0, localFailed = 0;
             double localShare = 0, localSquared = 0;
@@ -74,6 +75,7 @@ public static class MonteCarloSimulator
             var opponentHands = new WeightedHoleCards[opponentCount];
             for (int i = start; i < end; i++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var rng = new Random(unchecked((int)((uint)actualSeed + 0x9E3779B9u * (uint)(i + 1))));
                 var used = new HashSet<Card>(known);
                 bool allocated = false;
@@ -95,6 +97,7 @@ public static class MonteCarloSimulator
                 // 독립 가중 범위를 함께 뽑고 충돌 시 전체 재시도하여 순차 배분 편향을 피합니다.
                 for (int attempt = 0; attempt < 2000 && !allocated; attempt++)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     used.Clear(); used.UnionWith(known);
                     allocated = true;
                     for (int opponent = 0; opponent < opponentCount; opponent++)

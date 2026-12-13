@@ -21,7 +21,7 @@ public static class OpponentRangeEstimator
         if (observations.Length > count) return Array.Empty<OpponentRange>();
         // 같은 프레임에서 여러 액션을 처음 본 경우에는 좌석 순서가 행동 순서가 아닙니다.
         var orderedHistory = state.ActionHistory.GroupBy(h => h.ObservedAtUtc).Where(g => g.Count() == 1)
-            .Select(g => g.Single()).Where(h => h.ObservedAtUtc <= state.ObservedAtUtc && h.Street <= state.Street)
+            .Select(g => g.Single()).Where(h => !h.IsHero && h.ObservedAtUtc <= state.ObservedAtUtc && h.Street <= state.Street)
             .OrderBy(h => h.ObservedAtUtc).ToArray();
         var ranges = new List<OpponentRange>();
         for (int opponent = 0; opponent < count; opponent++)

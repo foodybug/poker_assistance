@@ -180,27 +180,46 @@ public class ScreenCaptureService
         return GetWindowRect(hWnd, out rect) && rect.Width > 0 && rect.Height > 0;
     }
 
-    public static Bitmap? CaptureWindow(IntPtr hWnd)
+    /// <summary>모든 모니터를 포함하는 물리 픽셀 경계. 보정과 분석이 같은 좌표계를 사용합니다.</summary>
+    public static RECT GetDesktopBounds() => new()
     {
-        if (hWnd == IntPtr.Zero || !IsWindowVisible(hWnd) || IsIconic(hWnd)) return null;
+        Left = GetSystemMetrics(76),
+        Top = GetSystemMetrics(77),
+        Right = GetSystemMetrics(76) + GetSystemMetrics(78),
+        Bottom = GetSystemMetrics(77) + GetSystemMetrics(79)
+    };
+
+    public static Bitmap? CaptureWindow(IntPtr hWnd) => CaptureWindow(hWnd, out _);
+
+    public static Bitmap? CaptureWindow(IntPtr hWnd, out string diagnostic)
+    {
+        diagnostic = "";
+        if (hWnd == IntPtr.Zero) { diagnostic = "대상 게임 창을 먼저 지정하세요."; return null; }
+        if (!IsWindowVisible(hWnd)) { diagnostic = "대상 창이 닫혔거나 숨겨져 있습니다. 창을 다시 지정하세요."; return null; }
+        if (IsIconic(hWnd)) { diagnostic = "대상 창이 최소화되어 있습니다. 게임 창을 복원하세요."; return null; }
 
         if (!GetWindowBounds(hWnd, out RECT rect) || rect.Width <= 20 || rect.Height <= 20)
         {
+            diagnostic = "대상 창의 크기와 위치를 확인하지 못했습니다. 게임을 창 모드로 표시하고 다시 지정하세요.";
             return null;
         }
         GetWindowThreadProcessId(hWnd, out uint targetProcessId);
-        if (targetProcessId == 0) return null;
+        if (targetProcessId == 0) { diagnostic = "대상 창의 프로세스를 확인하지 못했습니다. 창을 다시 지정하세요."; return null; }
 
         // GPU 게임이 PrintWindow를 처리하지 않거나 오래 대기하는 경우를 피합니다.
         // 실제로 가려지지 않은 창만 화면에서 먼저 읽으며, 선택 차폐창/HUD도 가림으로 취급합니다.
         if (IsWindowUnobscured(hWnd, rect))
         {
             var screenFrame = CaptureDesktopRegion(new Rectangle(rect.Left, rect.Top, rect.Width, rect.Height));
-            if (screenFrame != null && IsFrameUsable(screenFrame) && IsSameVisibleTarget(hWnd, targetProcessId, rect)) return screenFrame;
+            if (screenFrame != null && IsFrameUsable(screenFrame) && IsSameVisibleTarget(hWnd, targetProcessId, rect))
+            {
+                diagnostic = $"화면 복사 성공 · {rect.Width}×{rect.Height}px";
+                return screenFrame;
+            }
             screenFrame?.Dispose();
         }
 
-        if (!IsSameTarget(hWnd, targetProcessId, rect)) return null;
+        if (!IsSameTarget(hWnd, targetProcessId, rect)) { diagnostic = "캡처 도중 대상 창이 이동·종료되거나 프로세스가 바뀌었습니다. 다시 캡처하세요."; return null; }
         // 가려진 창은 자체 렌더링으로만 읽습니다. 다른 앱의 픽셀이 섞이지 않습니다.
         if (GetWindowRect(hWnd, out RECT windowRect) && windowRect.Width > 20 && windowRect.Height > 20)
         {
@@ -218,19 +237,30 @@ public class ScreenCaptureService
             if (printed && x >= 0 && y >= 0 && x + rect.Width <= rendered.Width && y + rect.Height <= rendered.Height)
             {
                 var crop = rendered.Clone(new Rectangle(x, y, rect.Width, rect.Height), PixelFormat.Format32bppArgb);
-                if (IsFrameUsable(crop) && IsSameTarget(hWnd, targetProcessId, rect)) return crop;
+                if (IsFrameUsable(crop) && IsSameTarget(hWnd, targetProcessId, rect))
+                {
+                    diagnostic = $"창 자체 렌더링 성공 · {rect.Width}×{rect.Height}px";
+                    return crop;
+                }
                 crop.Dispose();
             }
         }
 
         // PrintWindow를 지원하지 않는 앱은 창이 실제로 보일 때만 화면 복사를 허용합니다.
-        if (!IsWindowUnobscured(hWnd, rect)) return null;
+        if (!IsWindowUnobscured(hWnd, rect))
+        {
+            diagnostic = "게임 창이 다른 창에 가려져 있고 창 자체 캡처도 지원되지 않습니다. 이 앱과 다른 창을 게임 바깥으로 옮기세요.";
+            return null;
+        }
         var visible = CaptureDesktopRegion(new Rectangle(rect.Left, rect.Top, rect.Width, rect.Height));
         if (visible != null && (!IsFrameUsable(visible) || !IsSameVisibleTarget(hWnd, targetProcessId, rect)))
         {
             visible.Dispose();
+            diagnostic = "캡처가 검정·단색이거나 캡처 도중 창이 바뀌었습니다. 게임을 창 모드로 표시하고 화면 캡처 제한을 확인하세요.";
             return null;
         }
+        diagnostic = visible == null ? "화면 복사에 실패했습니다. 잠금 화면·원격 세션·게임의 캡처 제한을 확인하세요."
+            : $"화면 복사 성공 · {rect.Width}×{rect.Height}px";
         return visible;
     }
 
@@ -284,10 +314,18 @@ public class ScreenCaptureService
         return maximum - minimum >= 12 && sumSquares / count - Math.Pow(sum / count, 2) >= 4;
     }
 
-    public static Bitmap? CaptureDesktopRegion(Rectangle region)
+    public static Bitmap? CaptureDesktopRegion(Rectangle region) => CaptureDesktopRegion(region, out _);
+
+    public static Bitmap? CaptureDesktopRegion(Rectangle region, out string diagnostic)
     {
-        int w = Math.Max(1, region.Width);
-        int h = Math.Max(1, region.Height);
+        diagnostic = "";
+        if (region.Width <= 0 || region.Height <= 0)
+        {
+            diagnostic = "캡처할 화면의 물리 픽셀 크기가 유효하지 않습니다.";
+            return null;
+        }
+        int w = region.Width;
+        int h = region.Height;
         var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
         try
         {
@@ -296,11 +334,13 @@ public class ScreenCaptureService
                 g.CopyFromScreen(region.Left, region.Top, 0, 0, region.Size, CopyPixelOperation.SourceCopy);
             }
         }
-        catch
+        catch (Exception ex)
         {
             bmp.Dispose();
+            diagnostic = $"화면 복사 실패: {ex.Message}";
             return null;
         }
+        diagnostic = $"바탕화면 복사 성공 · {w}×{h}px";
         return bmp;
     }
 

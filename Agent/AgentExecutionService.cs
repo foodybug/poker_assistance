@@ -277,11 +277,12 @@ public sealed class AgentExecutionService
         before.Prediction.Action == after.Prediction.Action && before.Prediction.Amount == after.Prediction.Amount && before.Prediction.ModelId == after.Prediction.ModelId &&
         SameCards(before.State.HeroCards, after.State.HeroCards) && SameCards(before.State.BoardCards, after.State.BoardCards) &&
         before.State.PotSize == after.State.PotSize && before.State.CallAmount == after.State.CallAmount && before.State.HeroStack == after.State.HeroStack &&
-        before.State.HeroCommittedBet == after.State.HeroCommittedBet && before.State.BigBlind == after.State.BigBlind && before.State.AmountUnit == after.State.AmountUnit &&
+        before.State.HeroCommittedBet == after.State.HeroCommittedBet && before.State.HeroSeatIndex == after.State.HeroSeatIndex &&
+        before.State.BigBlind == after.State.BigBlind && before.State.AmountUnit == after.State.AmountUnit &&
         before.State.EffectiveStack == after.State.EffectiveStack && before.State.HeroPosition == after.State.HeroPosition && before.State.OpponentCount == after.State.OpponentCount &&
         before.State.LastOpponentAction == after.State.LastOpponentAction && before.State.OpponentBetAmount == after.State.OpponentBetAmount &&
-        before.State.ActionHistory.OrderBy(history => history.ObservedAtUtc).Select(history => (history.SeatIndex, history.Action, history.Amount, history.Street))
-            .SequenceEqual(after.State.ActionHistory.OrderBy(history => history.ObservedAtUtc).Select(history => (history.SeatIndex, history.Action, history.Amount, history.Street))) &&
+        before.State.ActionHistory.OrderBy(history => history.ObservedAtUtc).Select(history => (history.SeatIndex, history.IsHero, history.Action, history.Amount, history.Street))
+            .SequenceEqual(after.State.ActionHistory.OrderBy(history => history.ObservedAtUtc).Select(history => (history.SeatIndex, history.IsHero, history.Action, history.Amount, history.Street))) &&
         before.State.Opponents.OrderBy(player => player.SeatIndex).Select(player => (player.SeatIndex, player.IsHero, player.IsActive, player.Action, player.BetAmount, player.Stack))
             .SequenceEqual(after.State.Opponents.OrderBy(player => player.SeatIndex).Select(player => (player.SeatIndex, player.IsHero, player.IsActive, player.Action, player.BetAmount, player.Stack)));
 
@@ -300,7 +301,10 @@ public sealed class AgentExecutionService
     private static ExecutionRequest Snapshot(ExecutionRequest request) => request with
     {
         State = request.State with { HeroCards = request.State.HeroCards.ToArray(), BoardCards = request.State.BoardCards.ToArray(),
-            Opponents = request.State.Opponents.ToArray(), ActionHistory = request.State.ActionHistory.ToArray(), Warnings = request.State.Warnings.ToArray() },
+            Opponents = request.State.Opponents.ToArray(), ActionHistory = request.State.ActionHistory.ToArray(),
+            Players = request.State.Players?.ToArray() ?? Array.Empty<PlayerObservation>(),
+            PlayerActionHistory = request.State.PlayerActionHistory?.ToArray() ?? Array.Empty<ActionObservation>(),
+            Warnings = request.State.Warnings.ToArray() },
         Prediction = request.Prediction with { Probabilities = request.Prediction.Probabilities.ToDictionary(pair => pair.Key, pair => pair.Value) }
     };
 

@@ -170,6 +170,14 @@ public static class VisionRegressionTests
             Require(rejected, "NaN 영역 허용");
         });
 
+        Check("창 미지정과 잘못된 화면 크기는 원인을 함께 반환", () =>
+        {
+            using var missingWindow = ScreenCaptureService.CaptureWindow(IntPtr.Zero, out string windowReason);
+            Require(missingWindow == null && windowReason.Contains("지정"), "창 미지정 사유 누락");
+            using var invalidDesktop = ScreenCaptureService.CaptureDesktopRegion(System.Drawing.Rectangle.Empty, out string desktopReason);
+            Require(invalidDesktop == null && desktopReason.Contains("크기"), "0 크기 캡처를 임의의 1px 이미지로 대체하거나 사유 누락");
+        });
+
         return failed;
     }
 

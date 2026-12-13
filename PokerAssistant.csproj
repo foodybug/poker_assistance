@@ -23,6 +23,7 @@
   <ItemGroup>
     <Content Include="Assets\Models\**" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Assets\Ocr\**" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\TestImages\wpl-*.png" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <Target Name="PostBuild" AfterTargets="PostBuildEvent" Condition="'$(CopyBuildOutputToProjectRoot)' != 'false'">

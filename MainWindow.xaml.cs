@@ -75,7 +75,8 @@ public partial class MainWindow : Window
         try
         {
             LogStartup("Loading profile...");
-            if (!App.IsSmokeTest) _profileManager.LoadProfile();
+            if (!App.IsSmokeTest && !_profileManager.LoadProfile())
+                MessageBox.Show($"저장된 보정 설정을 읽지 못해 기본 영역을 사용합니다.\n{_profileManager.LastError}", "설정 불러오기", MessageBoxButton.OK, MessageBoxImage.Warning);
             PlatformComboBox.SelectedIndex = _profileManager.CurrentProfile.Name.Contains("Netmarble") ? 0 : _profileManager.CurrentProfile.Name.Contains("Winjoy") ? 1 : 2;
             InitializeAnalysisControls();
             InitializeAgentControls();
@@ -154,6 +155,8 @@ public partial class MainWindow : Window
 
     public void PopulateWindowsList()
     {
+        var previousTarget = _turnDetector?.TargetHwnd ?? IntPtr.Zero;
+        bool preserveTarget = _turnDetector?.HasExplicitTarget == true;
         TargetWindowComboBox.Items.Clear();
         _detectedWindows.Clear();
 
@@ -165,25 +168,25 @@ public partial class MainWindow : Window
         var windows = ScreenCaptureService.FindWindows("");
         int selectIndex = 0;
         int idx = 1;
+        int bestPriority = 0;
+        int previousIndex = preserveTarget && previousTarget == IntPtr.Zero ? 0 : -1;
 
         foreach (var (hwnd, title) in windows)
         {
             _detectedWindows.Add((hwnd, title));
             TargetWindowComboBox.Items.Add(title);
 
-            // Auto-select poker game if matched
-            if (title.Contains("WPL", StringComparison.OrdinalIgnoreCase) ||
-                title.Contains("poker", StringComparison.OrdinalIgnoreCase) ||
-                title.Contains("포커", StringComparison.OrdinalIgnoreCase) ||
-                title.Contains("netmarble", StringComparison.OrdinalIgnoreCase) ||
-                title.Contains("winjoy", StringComparison.OrdinalIgnoreCase))
+            if (preserveTarget && hwnd == previousTarget) previousIndex = idx;
+            int priority = TargetWindowPriority.Score(title);
+            if (priority > bestPriority)
             {
+                bestPriority = priority;
                 selectIndex = idx;
             }
             idx++;
         }
 
-        TargetWindowComboBox.SelectedIndex = selectIndex;
+        TargetWindowComboBox.SelectedIndex = previousIndex >= 0 ? previousIndex : selectIndex;
     }
 
     private void TargetWindow_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -334,7 +337,7 @@ public partial class MainWindow : Window
     {
         if (_closing || _selectingWindow) return;
         if (DateTime.UtcNow - _latestState.ObservedAtUtc > TimeSpan.FromSeconds(5) && ManualCardsCheck.IsChecked != true)
-            ShowWaiting("화면 정보가 오래되어 재확인 중입니다.");
+            ExpireAnalysis("화면 정보가 오래되어 재확인 중입니다.");
         _ = CaptureAndAnalyzeAsync();
     }
 
@@ -462,27 +465,24 @@ public partial class MainWindow : Window
             if (_closing) { frame.Dispose(); return; }
             TurnStatusBorder.Background = new SolidColorBrush(Color.FromRgb(6, 78, 59));
             TurnPulseDot.Fill = Brushes.LightGreen;
-            TurnStatusText.Text = "내 턴 관측 · 화면 분석 중";
-            GaugePercentText.Text = "내 턴";
+            TurnStatusText.Text = "화면 변화 감지 · 카드와 버튼 확인 중";
+            GaugePercentText.Text = "변화 감지";
             _ = CaptureAndAnalyzeAsync(false, frame, capturedAtUtc);
         }));
     }
 
-    private void OnTurnEnded()
+    internal void OnTurnEnded()
     {
         if (_closing) return;
         Dispatcher.BeginInvoke(new Action(() =>
         {
             if (_closing) return;
-            if (_manualSession) return;
-            _latestState = _latestState with { IsHeroTurn = false };
-            _requestVersion++;
-            _manualSession = false;
             TurnStatusBorder.Background = new SolidColorBrush(Color.FromRgb(31, 41, 55));
             TurnPulseDot.Fill = Brushes.SlateGray;
-            TurnStatusText.Text = "상대 턴 / 내 턴 재확인 중";
-            GaugePercentText.Text = "대기";
-            ShowWaiting("내 턴이 확인되면 추천을 갱신합니다. 수동 분석 버튼으로 현재 상태를 비교할 수 있습니다.");
+            TurnStatusText.Text = "화면 변화 대기 · 카드 분석은 계속 표시";
+            GaugePercentText.Text = "변화 대기";
+            // 움직임이 멈춘 것은 실제 턴 종료의 근거가 아닙니다.
+            // 카드 분석과 액션 버튼으로 확인한 상태는 다음 캡처까지 유지합니다.
         }));
     }
 
@@ -703,10 +703,16 @@ public partial class MainWindow : Window
         {
             var calib = new CalibrationWindow(_profileManager.CurrentProfile, updated =>
             {
+                var previous = _profileManager.CurrentProfile;
                 _profileManager.CurrentProfile = updated;
-                _profileManager.SaveProfile();
+                if (!_profileManager.SaveProfile())
+                {
+                    _profileManager.CurrentProfile = previous;
+                    throw new InvalidOperationException(_profileManager.LastError);
+                }
                 ResetObservedState();
                 InitTurnDetector();
+                return true;
             });
             calib.SetCaptureTarget(_turnDetector?.TargetHwnd ?? IntPtr.Zero);
             calib.Owner = this;
@@ -780,6 +786,7 @@ public partial class MainWindow : Window
     private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
         _closing = true;
+        CancelAnalysis();
         _windowPicker?.Close();
         _requestVersion++;
         _inputDebounce.Stop();
@@ -796,42 +803,27 @@ public partial class MainWindow : Window
 
     private static bool IsAutoStartEnabled()
     {
-        try
-        {
-            using RegistryKey? key = Registry.CurrentUser.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", false);
-            return key?.GetValue("PokerAssistant") != null;
-        }
-        catch
-        {
-            return false;
-        }
+        return new WindowsStartupService().IsEnabled(out _);
     }
 
-    private static void SetAutoStart(bool enable)
+    private static bool SetAutoStart(bool enable)
     {
-        try
-        {
-            using RegistryKey? key = Registry.CurrentUser.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", true);
-            if (key == null) return;
-
-            if (enable)
-            {
-                string exePath = Environment.ProcessPath ?? System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "PokerAssistant.exe");
-                key.SetValue("PokerAssistant", $"\"{exePath}\"");
-            }
-            else
-            {
-                key.DeleteValue("PokerAssistant", false);
-            }
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show($"시작 프로그램 등록 설정 중 오류가 발생했습니다:\n{ex.Message}", "자동 실행 설정", MessageBoxButton.OK, MessageBoxImage.Warning);
-        }
+        string executable = System.IO.Path.Combine(AppContext.BaseDirectory, "PokerAssistant.exe");
+        bool success = new WindowsStartupService().SetEnabled(enable, executable, out string error);
+        if (!success) MessageBox.Show(error, "자동 실행 설정", MessageBoxButton.OK, MessageBoxImage.Warning);
+        return success;
     }
 
     private void AutoStart_Changed(object sender, RoutedEventArgs e)
     {
-        SetAutoStart(AutoStartCheck.IsChecked == true);
+        if (SetAutoStart(AutoStartCheck.IsChecked == true)) return;
+        AutoStartCheck.Checked -= AutoStart_Changed;
+        AutoStartCheck.Unchecked -= AutoStart_Changed;
+        try { AutoStartCheck.IsChecked = IsAutoStartEnabled(); }
+        finally
+        {
+            AutoStartCheck.Checked += AutoStart_Changed;
+            AutoStartCheck.Unchecked += AutoStart_Changed;
+        }
     }
 }

@@ -171,6 +171,10 @@
                             <Button Content="💰 팟 영역 지정" Background="#D97706" Foreground="White" FontWeight="Bold" FontSize="11"
                                     Height="30" Margin="2,0" BorderThickness="0" Cursor="Hand" Click="SetPotRegion_Click"/>
                         </UniformGrid>
+                        <Button Content="WPL 세로형 기본 영역 적용" Click="ApplyPortraitRegions_Click" Margin="2,8,2,0" Padding="5"
+                                ToolTip="세로형 테이블의 내 카드·보드·팟·내 스택 영역을 맞춥니다. 적용 후 실제 영역 뷰와 금액 단위를 확인하세요."/>
+                        <TextBlock Text="카드 영역에는 카드만, 숫자 영역에는 한 줄 금액만 포함하세요. 상대 수·포지션이 미확인이면 아래 수동 입력을 사용할 수 있습니다."
+                                   TextWrapping="Wrap" FontSize="10" Foreground="#94A3B8" Margin="2,6,2,0"/>
                         <Expander Header="WPL 6인 · 상황 / 좌석 인식 영역 보정" Foreground="#CBD5E1" Margin="0,8,0,0">
                             <StackPanel Margin="0,6,0,0">
                                 <TextBlock Text="먼저 게임 창을 지정하세요. 각 버튼으로 실제 화면의 해당 영역을 드래그합니다." TextWrapping="Wrap" Foreground="#94A3B8" FontSize="10" Margin="0,0,0,6"/>
@@ -192,6 +196,9 @@
                                     <Button Content="액션 표기" Tag="Action" Click="SetSeatRegion_Click" Margin="2" Padding="3"/>
                                     <Button Content="베팅액" Tag="Bet" Click="SetSeatRegion_Click" Margin="2" Padding="3"/>
                                     <Button Content="남은 스택" Tag="Stack" Click="SetSeatRegion_Click" Margin="2" Padding="3"/>
+                                    <Button Content="플레이어 이름" Tag="Name" Click="SetSeatRegion_Click" Margin="2" Padding="3"/>
+                                    <Button Content="착석/빈자리" Tag="Presence" Click="SetSeatRegion_Click" Margin="2" Padding="3"/>
+                                    <Button Content="보유 카드 영역" Tag="Cards" Click="SetSeatRegion_Click" Margin="2" Padding="3"/>
                                 </UniformGrid>
                                 <Button Content="상황·좌석 영역 보정 초기화" Click="ResetContextRegions_Click" Margin="2,6,2,0" Padding="3"/>
                             </StackPanel>
@@ -206,6 +213,12 @@
                             <TextBlock Text="📷 실시간 영역 뷰어 (프로그램이 지금 보고 있는 실제 화면)" FontSize="11" FontWeight="Bold" Foreground="#A78BFA"/>
                             <Button Content="🔄 새로고침" FontSize="10" Background="Transparent" Foreground="#38BDF8" BorderThickness="0" Cursor="Hand" Click="RefreshInspectors_Click"/>
                         </DockPanel>
+                        <TextBlock x:Name="RecognitionSummaryText" Text="게임 창과 영역을 지정하면 인식 상태가 표시됩니다."
+                                   TextWrapping="Wrap" FontSize="11" Foreground="#E2E8F0" Margin="0,0,0,6"/>
+                        <Expander Header="인식 상세 · OCR 원문 / 신뢰도 / 미설정 영역" Foreground="#CBD5E1" Margin="0,0,0,6">
+                            <TextBlock x:Name="RecognitionDiagnosticsText" Text="아직 캡처한 화면이 없습니다."
+                                       TextWrapping="Wrap" FontSize="11" Foreground="#CBD5E1" Margin="4,6"/>
+                        </Expander>
 
                         <!-- 2x2 Grid of Live Captures -->
                         <Grid>
@@ -274,6 +287,42 @@
                                 </StackPanel>
                             </Border>
                         </Grid>
+                        <Expander x:Name="PlayerRecognitionPanel" Header="플레이어별 포지션 · 행동" IsExpanded="True"
+                                  Foreground="#93C5FD" Margin="0,10,0,0">
+                            <StackPanel Margin="0,6,0,0">
+                                <Button Content="WPL 세로형 6좌석 기본 영역 적용" Click="ApplyPortraitPlayerRegions_Click" Padding="4" Margin="2,0,2,6"/>
+                                <TextBlock x:Name="PlayerTrackingStatusText" Text="좌석과 딜러 버튼을 확인하고 있습니다."
+                                           TextWrapping="Wrap" Foreground="#94A3B8" FontSize="11" Margin="2,0,2,6"/>
+                                <DataGrid x:Name="PlayersGrid" AutoGenerateColumns="False" IsReadOnly="True"
+                                          CanUserAddRows="False" CanUserDeleteRows="False" CanUserSortColumns="False"
+                                          CanUserResizeRows="False" HeadersVisibility="Column" RowHeaderWidth="0"
+                                          Background="#0F172A" Foreground="#E2E8F0" BorderBrush="#334155"
+                                          RowBackground="#0F172A" AlternatingRowBackground="#162033" AlternationCount="2"
+                                          GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#253449"
+                                          FontSize="10" MinRowHeight="27" MaxHeight="240" HorizontalScrollBarVisibility="Auto">
+                                    <DataGrid.ColumnHeaderStyle><Style TargetType="DataGridColumnHeader">
+                                        <Setter Property="Background" Value="#1E293B"/><Setter Property="Foreground" Value="#94A3B8"/>
+                                        <Setter Property="BorderBrush" Value="#334155"/><Setter Property="Padding" Value="3,5"/>
+                                    </Style></DataGrid.ColumnHeaderStyle>
+                                    <DataGrid.RowStyle><Style TargetType="DataGridRow"><Setter Property="ToolTip" Value="{Binding Details}"/></Style></DataGrid.RowStyle>
+                                    <DataGrid.Columns>
+                                        <DataGridTextColumn Header="좌석" Binding="{Binding Seat}" Width="40"/>
+                                        <DataGridTextColumn Header="포지션" Binding="{Binding Position}" Width="53"/>
+                                        <DataGridTextColumn Header="플레이어" Binding="{Binding Name}" Width="*" MinWidth="65"/>
+                                        <DataGridTextColumn Header="행동" Binding="{Binding Action}" Width="45"/>
+                                        <DataGridTextColumn Header="총베팅" Binding="{Binding Bet}" Width="47"/>
+                                        <DataGridTextColumn Header="스택" Binding="{Binding Stack}" Width="50"/>
+                                        <DataGridTextColumn Header="상태" Binding="{Binding State}" Width="45"/>
+                                        <DataGridTextColumn Header="확인" Binding="{Binding Confidence}" Width="43"/>
+                                    </DataGrid.Columns>
+                                </DataGrid>
+                                <TextBlock Text="이번 핸드의 행동 관측 이력 · 스트리트는 관측 기준이며 동일 프레임의 실제 순서는 미확정입니다."
+                                           TextWrapping="Wrap" Foreground="#94A3B8" FontSize="10" Margin="2,8,2,4"/>
+                                <ScrollViewer MaxHeight="150" VerticalScrollBarVisibility="Auto">
+                                    <TextBlock x:Name="PlayerActionHistoryText" TextWrapping="Wrap" Foreground="#CBD5E1" FontSize="11" Margin="2"/>
+                                </ScrollViewer>
+                            </StackPanel>
+                        </Expander>
                     </StackPanel>
                 </Border>
 
@@ -328,6 +377,7 @@
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
 
                         <DockPanel Grid.Row="0">
@@ -342,6 +392,8 @@
                             <TextBlock x:Name="BetSizeText" Text="—" FontSize="13" FontWeight="Bold" Foreground="#F1F5F9"/>
                             <TextBlock x:Name="HeroHandTitleText" Text="" FontSize="12" FontWeight="SemiBold" Foreground="#38BDF8" HorizontalAlignment="Right"/>
                         </DockPanel>
+                        <TextBlock x:Name="AnalysisRequirementsText" Grid.Row="2" TextWrapping="Wrap"
+                                   Foreground="#CBD5E1" FontSize="11" Margin="0,8,0,0"/>
                     </Grid>
                 </Border>
 
@@ -350,11 +402,13 @@
                     <StackPanel>
                         <!-- Equity Bar -->
                         <DockPanel Margin="0,0,0,4">
-                            <TextBlock Text="에퀴티 (승률)" FontSize="12" FontWeight="Bold" Foreground="#34D399"/>
+                            <TextBlock x:Name="EquityCaptionText" Text="카드 기준 참고 에퀴티" FontSize="12" FontWeight="Bold" Foreground="#34D399"/>
                             <TextBlock x:Name="EquityText" Text="—" FontSize="13" FontWeight="ExtraBold" Foreground="#34D399" HorizontalAlignment="Right"/>
                         </DockPanel>
                         <ProgressBar x:Name="EquityProgressBar" Height="10" Value="0" Maximum="100"
                                      Foreground="#10B981" Background="#1F2937" BorderThickness="0" Margin="0,0,0,8"/>
+                        <TextBlock x:Name="CardAnalysisDetailsText" TextWrapping="Wrap" FontSize="12"
+                                   Foreground="#E2E8F0" Margin="0,0,0,8"/>
 
                         <!-- Pot Odds Bar -->
                         <DockPanel Margin="0,0,0,4">

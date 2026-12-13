@@ -274,7 +274,7 @@ public partial class MainWindow
             using var frame = ScreenCaptureService.CaptureWindow(request.Target.Handle);
             if (frame == null) return null;
             DateTime at = DateTime.UtcNow;
-            var cards = CardRecognitionEngine.RecognizeTableState(frame, profile);
+            var cards = CardRecognitionEngine.RecognizeTableState(frame, profile, recognizeLegacyPot: false);
             var context = _contextRecognition.Recognize(frame, profile);
             var observation = TableObservationAssembler.Compose(context, cards, at);
             token.ThrowIfCancellationRequested();

@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.IO;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
@@ -13,15 +14,19 @@ namespace PokerAssistant.UI;
 public partial class CalibrationWindow : Window
 {
     private readonly GameProfile _profile;
-    private readonly Action<GameProfile> _onSaved;
+    private readonly Func<GameProfile, bool> _onSaved;
     private Bitmap? _currentCapture;
     private IntPtr _targetHwnd;
     private bool _hasCaptureTarget;
 
     public CalibrationWindow(GameProfile profile, Action<GameProfile> onSaved)
+        : this(profile, updated => { onSaved(updated); return true; }) { }
+
+    public CalibrationWindow(GameProfile profile, Func<GameProfile, bool> onSaved)
     {
         InitializeComponent();
-        _profile = profile;
+        // 취소나 저장 실패로 현재 사용 중인 프로필을 미리 바꾸지 않습니다.
+        _profile = JsonSerializer.Deserialize<GameProfile>(JsonSerializer.Serialize(profile))!;
         _onSaved = onSaved;
 
         LoadSlidersFromProfile();
@@ -56,26 +61,25 @@ public partial class CalibrationWindow : Window
     {
         _currentCapture?.Dispose();
         _currentCapture = null;
+        string diagnostic = "대상 게임 창을 먼저 지정하세요.";
         if (_hasCaptureTarget && _targetHwnd != IntPtr.Zero)
         {
-            _currentCapture = ScreenCaptureService.CaptureWindow(_targetHwnd);
+            _currentCapture = ScreenCaptureService.CaptureWindow(_targetHwnd, out diagnostic);
         }
         else if (!_hasCaptureTarget)
         {
             var windows = ScreenCaptureService.FindWindows(_profile.TargetWindowKeyword);
-            if (windows.Count > 0) _currentCapture = ScreenCaptureService.CaptureWindow(windows[0].Hwnd);
+            if (windows.Count > 0) _currentCapture = ScreenCaptureService.CaptureWindow(windows[0].Hwnd, out diagnostic);
         }
         else
         {
-            int screenW = (int)SystemParameters.PrimaryScreenWidth;
-            int screenH = (int)SystemParameters.PrimaryScreenHeight;
-            if (screenW <= 0) screenW = 1920;
-            if (screenH <= 0) screenH = 1080;
-            var bounds = new System.Drawing.Rectangle(0, 0, screenW, screenH);
-            _currentCapture = ScreenCaptureService.CaptureDesktopRegion(bounds);
+            var bounds = ScreenCaptureService.GetDesktopBounds();
+            _currentCapture = ScreenCaptureService.CaptureDesktopRegion(
+                new System.Drawing.Rectangle(bounds.Left, bounds.Top, bounds.Width, bounds.Height), out diagnostic);
         }
 
         CapturedImage.Source = null;
+        CaptureStatusText.Text = diagnostic;
 
         if (_currentCapture != null)
         {
@@ -184,8 +188,16 @@ public partial class CalibrationWindow : Window
         _profile.BoardCardsRegion = ValidBounds(BoardXSlider.Value, BoardYSlider.Value, BoardWSlider.Value, BoardHSlider.Value);
         _profile.TimerGaugeRegion = ValidBounds(TimerXSlider.Value, TimerYSlider.Value, TimerWSlider.Value, TimerHSlider.Value);
 
-        _onSaved?.Invoke(_profile);
-        Close();
+        try
+        {
+            if (_onSaved(_profile)) Close();
+            else MessageBox.Show(this, "영역 설정을 저장하지 못했습니다. 메인 화면의 저장 오류를 확인한 뒤 다시 시도하세요.",
+                "보정 저장 실패", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"영역 설정을 저장하지 못했습니다:\n{ex.Message}", "보정 저장 실패", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
     }
 
     private static RectF ValidBounds(double x, double y, double width, double height)

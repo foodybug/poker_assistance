@@ -113,6 +113,66 @@ public static class EngineRegressionTests
                 .Where(c => c.Action is ActionType.RaiseSmall or ActionType.RaiseMedium or ActionType.RaiseLarge or ActionType.AllIn)
                 .All(c => c.Amount >= 50 && c.Amount <= 1000);
         });
+        Check("본인 레이즈를 포함한 10→30→50 이력의 최소 증액은 20", () =>
+        {
+            var state = State("As Ah", "") with
+            {
+                PotSize = 40, CallAmount = 20, HeroCommittedBet = 30,
+                LastOpponentAction = PlayerActionType.Raise, OpponentBetAmount = 50,
+                ActionHistory = new[]
+                {
+                    new ActionObservation(1, PlayerActionType.Bet, 10, GameStreet.Preflop, DateTime.UnixEpoch),
+                    new ActionObservation(0, PlayerActionType.Raise, 30, GameStreet.Preflop, DateTime.UnixEpoch.AddSeconds(1)) { IsHero = true },
+                    new ActionObservation(1, PlayerActionType.Raise, 50, GameStreet.Preflop, DateTime.UnixEpoch.AddSeconds(2))
+                }
+            };
+            var advice = GtoStrategyEngine.EvaluateAction(state, Sim(85));
+            return BettingRules.MinimumRaiseIncrement(state) == 20 &&
+                advice.CandidateActions.Any(c => c.Action == ActionType.RaiseSmall && Near(c.Amount, 40)) &&
+                Agent.DecisionFeatures.TryValidateAction(state, PlayerActionType.Raise, 40, out _) &&
+                !Agent.DecisionFeatures.TryValidateAction(state, PlayerActionType.Raise, 39, out _);
+        });
+        Check("본인과 상대 공격이 같은 시각이면 최소 레이즈와 실행을 보류", () =>
+        {
+            var state = State("As Ah", "") with
+            {
+                CallAmount = 20, LastOpponentAction = PlayerActionType.Raise, OpponentBetAmount = 50,
+                ActionHistory = new[]
+                {
+                    new ActionObservation(0, PlayerActionType.Raise, 30, GameStreet.Preflop, DateTime.UnixEpoch) { IsHero = true },
+                    new ActionObservation(1, PlayerActionType.Raise, 50, GameStreet.Preflop, DateTime.UnixEpoch)
+                }
+            };
+            return BettingRules.MinimumRaiseIncrement(state) == null &&
+                GtoStrategyEngine.EvaluateAction(state, Sim(85)).CandidateActions.All(c => c.Action is ActionType.Call or ActionType.Fold) &&
+                !Agent.DecisionFeatures.TryValidateAction(state, PlayerActionType.Raise, 100, out _);
+        });
+        Check("본인 이력을 상대 범위·압박 특징·상대 올인으로 사용하지 않음", () =>
+        {
+            var state = State("As Ah", "") with { CallAmount = 0, OpponentCount = 2 };
+            var heroHistory = state with
+            {
+                ActionHistory = new[] { new ActionObservation(1, PlayerActionType.AllIn, 30,
+                    GameStreet.Preflop, DateTime.UnixEpoch) { IsHero = true } },
+                Opponents = new[] { new PlayerObservation { SeatIndex = 1, Action = PlayerActionType.Unknown, IsActive = true } }
+            };
+            var baseline = state with { Opponents = heroHistory.Opponents };
+            Agent.DecisionFeatures.TryCreate(baseline, out var before, out _);
+            Agent.DecisionFeatures.TryCreate(heroHistory, out var after, out _);
+            return GtoStrategyEngine.EvaluateAction(heroHistory, Sim(85)).IsActionable &&
+                before.Features.SequenceEqual(after.Features) &&
+                OpponentRangeEstimator.Estimate(heroHistory)[0].Combos.All(c => c.Weight == 1);
+        });
+        Check("새 최소 증액 계산에서도 잔여 15의 숏스택 올인은 유지", () =>
+        {
+            var state = State("As Ah", "") with
+            {
+                HeroStack = 15, EffectiveStack = 15, LastOpponentAction = PlayerActionType.Bet, OpponentBetAmount = 10
+            };
+            return BettingRules.MinimumRaiseIncrement(state) == 10 &&
+                Agent.DecisionFeatures.TryValidateAction(state, PlayerActionType.AllIn, 15, out _) &&
+                GtoStrategyEngine.EvaluateAction(state, Sim(85)).CandidateActions.Any(c => c.Action == ActionType.AllIn && c.Amount == 15);
+        });
         Check("6인 테이블 BTN과 UTG 추정이 다름", () =>
         {
             var state = State("As Qs", "") with { OpponentCount = 5, CallAmount = 0, HeroPosition = Position.BTN };

@@ -33,6 +33,7 @@ public class TurnDetector : IDisposable
     public bool IsMyTurn => _isMyTurn;
     public IntPtr TargetHwnd => _targetHwnd;
     public bool HasExplicitTarget => _explicitTarget;
+    public string LastCaptureDiagnostic { get; private set; } = "아직 화면을 캡처하지 않았습니다.";
 
     public TurnDetector(GameProfile profile)
     {
@@ -102,36 +103,35 @@ public class TurnDetector : IDisposable
         }
     }
 
-    public Bitmap? CaptureCurrentTarget()
+    public Bitmap? CaptureCurrentTarget() => CaptureCurrentTarget(out _);
+
+    public Bitmap? CaptureCurrentTarget(out string diagnostic)
     {
+        Bitmap? frame;
         if (_explicitTarget)
         {
-            if (_targetHwnd != IntPtr.Zero) return ScreenCaptureService.CaptureWindow(_targetHwnd);
-            return CaptureDesktop();
+            frame = _targetHwnd != IntPtr.Zero ? ScreenCaptureService.CaptureWindow(_targetHwnd, out diagnostic) : CaptureDesktop(out diagnostic);
         }
-
-        if (_targetHwnd != IntPtr.Zero) return ScreenCaptureService.CaptureWindow(_targetHwnd);
-
-        // Auto find if not set
-        if (!string.IsNullOrEmpty(_profile.TargetWindowKeyword))
+        else if (_targetHwnd != IntPtr.Zero) frame = ScreenCaptureService.CaptureWindow(_targetHwnd, out diagnostic);
+        else if (!string.IsNullOrEmpty(_profile.TargetWindowKeyword))
         {
             var windows = ScreenCaptureService.FindWindows(_profile.TargetWindowKeyword);
             if (windows.Count > 0)
             {
                 _targetHwnd = windows[0].Hwnd;
-                return ScreenCaptureService.CaptureWindow(_targetHwnd);
+                frame = ScreenCaptureService.CaptureWindow(_targetHwnd, out diagnostic);
             }
-            return null;
+            else { frame = null; diagnostic = "설정한 키워드와 일치하는 게임 창이 없습니다. 창 찍기로 직접 지정하세요."; }
         }
-
-        // Fallback to active desktop screen
-        return CaptureDesktop();
+        else frame = CaptureDesktop(out diagnostic);
+        LastCaptureDiagnostic = diagnostic;
+        return frame;
     }
 
-    private static Bitmap? CaptureDesktop()
+    private static Bitmap? CaptureDesktop(out string diagnostic)
     {
-        int width = ScreenCaptureService.GetSystemMetrics(0), height = ScreenCaptureService.GetSystemMetrics(1);
-        return width > 0 && height > 0 ? ScreenCaptureService.CaptureDesktopRegion(new Rectangle(0, 0, width, height)) : null;
+        var bounds = ScreenCaptureService.GetDesktopBounds();
+        return ScreenCaptureService.CaptureDesktopRegion(new Rectangle(bounds.Left, bounds.Top, bounds.Width, bounds.Height), out diagnostic);
     }
 
     private void CheckTurnState(CancellationToken token)

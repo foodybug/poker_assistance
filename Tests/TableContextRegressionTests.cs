@@ -121,6 +121,44 @@ public static class TableContextRegressionTests
             "다음 정지 프레임에서도 불확실한 액션 순서 유지");
 
         tracker.Reset();
+        var firstBet = Frame() with
+        {
+            HeroCommittedBet = 0, CallAmount = 10,
+            Opponents = new[] { new PlayerObservation { SeatIndex = 1, Action = PlayerActionType.Bet,
+                BetAmount = 10, Stack = 300, IsActive = true, Confidence = 0.99 } }
+        };
+        tracker.Update(firstBet);
+        tracker.Update(Next(firstBet));
+        var heroRaise = firstBet with { HeroCommittedBet = 30, HeroAction = PlayerActionType.Raise,
+            HeroActionConfidence = 0.99, HeroStack = 470, CallAmount = 0 };
+        var unconfirmedHero = tracker.Update(Next(heroRaise));
+        Check(!unconfirmedHero.ActionHistory.Any(a => a.IsHero), "본인 액션도 한 프레임만으로 이력 확정하지 않음");
+        var confirmedHero = tracker.Update(Next(heroRaise));
+        Check(confirmedHero.ActionHistory.Count(a => a.IsHero) == 1 &&
+            confirmedHero.ActionHistory.Single(a => a.IsHero).Amount == 30 &&
+            confirmedHero.LastOpponentAction == PlayerActionType.Unknown,
+            "합의된 본인 총베팅·액션을 역할 구분하여 저장하고 마지막 상대 액션으로 표시하지 않음");
+        Check(tracker.Update(Next(heroRaise)).ActionHistory.Count(a => a.IsHero) == 1, "정지된 본인 레이즈 표식 중복 저장 방지");
+        var opponentReraise = heroRaise with { CallAmount = 20,
+            Opponents = new[] { firstBet.Opponents[0] with { Action = PlayerActionType.Raise, BetAmount = 50, Stack = 260 } } };
+        tracker.Update(Next(opponentReraise));
+        var confirmedReraise = tracker.Update(Next(opponentReraise));
+        Check(confirmedReraise.ActionHistory.Count == 3 && confirmedReraise.LastOpponentAction == PlayerActionType.Raise &&
+            confirmedReraise.OpponentBetAmount == 50 && BettingRules.MinimumRaiseIncrement(confirmedReraise) == 20,
+            "화면 합의 경로의 상대10→본인30→상대50 이력에서 최소 증액 20 보존");
+        var lowConfidenceHero = tracker.Update(Next(opponentReraise with { HeroActionConfidence = 0.1 }));
+        Check(lowConfidenceHero.HeroAction == PlayerActionType.Unknown && lowConfidenceHero.ActionHistory.Count == 3,
+            "현재 본인 액션 저신뢰도를 과거 합의로 덮어쓰지 않음");
+
+        tracker.Reset();
+        var simultaneousHero = opponentReraise with { HeroAction = PlayerActionType.Raise, HeroActionConfidence = .99 };
+        tracker.Update(simultaneousHero with { ObservedAtUtc = now });
+        var sameFrameAggression = tracker.Update(Next(simultaneousHero));
+        Check(sameFrameAggression.ActionHistory.Count == 2 && sameFrameAggression.LastOpponentAction == PlayerActionType.Unknown &&
+            BettingRules.MinimumRaiseIncrement(sameFrameAggression) == null,
+            "본인·상대 공격을 한 화면에서 처음 확인하면 순서를 임의로 확정하지 않음");
+
+        tracker.Reset();
         tracker.Update(Frame());
         tracker.Update(Next(Frame()));
         Check(!tracker.Update(Next(Frame() with { IsHeroTurn = false })).IsHeroTurn,

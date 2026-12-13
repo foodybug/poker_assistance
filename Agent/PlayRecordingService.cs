@@ -485,6 +485,8 @@ public sealed class PlayRecordingService
     private static TableState Snapshot(TableState state) => state with
     {
         HeroCards = state.HeroCards.ToArray(), BoardCards = state.BoardCards.ToArray(),
-        Opponents = state.Opponents.ToArray(), ActionHistory = state.ActionHistory.ToArray(), Warnings = state.Warnings.ToArray()
+        Opponents = state.Opponents.ToArray(), ActionHistory = state.ActionHistory.ToArray(),
+        Players = state.Players?.ToArray() ?? Array.Empty<PlayerObservation>(),
+        PlayerActionHistory = state.PlayerActionHistory?.ToArray() ?? Array.Empty<ActionObservation>(), Warnings = state.Warnings.ToArray()
     };
 }
